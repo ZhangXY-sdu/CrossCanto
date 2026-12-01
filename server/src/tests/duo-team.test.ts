@@ -79,13 +79,18 @@ test("TeamLedger: project init, DAG dependencies, memory, messages, model locks,
     assert.match(mem.content, /Panel FE clustered at firm level/);
 
     // Task DAG readiness
+    fs.writeFileSync(
+      path.join(projDir, "check_output.mjs"),
+      `import fs from "node:fs"; const d = JSON.parse(fs.readFileSync("output.json","utf8")); if (d.n !== 100) process.exit(1);\n`,
+      "utf8"
+    );
     const t1 = ledger.createTask(project.id, {
       id: "T1",
       title: "Clean data",
       owner: "codex",
       reviewer: "gemini",
       artifacts: ["output.json"],
-      verifyCommand: `node -e "const d = JSON.parse(require('fs').readFileSync('output.json','utf8')); if (d.n !== 100) process.exit(1);"`,
+      verifyCommand: "node check_output.mjs",
     });
     const t2 = ledger.createTask(project.id, {
       id: "T2",
@@ -412,6 +417,7 @@ rl.on("line", (line) => {
     assert.equal((batchRes.structuredContent as { count: number }).count, 2);
 
     // 4. Create task with failing verifyCommand -> self-heal increments rework
+    fs.writeFileSync(path.join(projDir, "fail_check.mjs"), "process.exit(1);\n", "utf8");
     await client.callTool({
       name: "team_task_upsert",
       arguments: {
@@ -420,7 +426,7 @@ rl.on("line", (line) => {
         title: "生成结果表",
         owner: "codex",
         artifacts: ["table1.csv"],
-        verifyCommand: "node -e 'process.exit(1)'",
+        verifyCommand: "node fail_check.mjs",
       },
     });
     const healRes = await client.callTool({

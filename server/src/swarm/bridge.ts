@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 export type SwarmMemberStatus = "working" | "waiting" | "done" | "blocked" | "stopped";
@@ -22,6 +23,7 @@ export interface FileLockRecord {
   engine: "gemini" | "codex";
   note: string;
   claimedAt: string;
+  expiresAt: string;
 }
 
 export interface SwarmRelayEvent {
@@ -33,6 +35,7 @@ export interface SwarmRelayEvent {
   artifacts: string[];
   threadId: string | null;
   createdAt: string;
+  readAt?: string | null;
 }
 
 export interface SwarmSessionState {
@@ -54,23 +57,48 @@ function nowIso(): string {
 export function normalizeLockPath(relOrAbs: string, rootPath: string): string {
   const trimmed = relOrAbs.trim();
   if (!trimmed) return "";
-  if (path.isAbsolute(trimmed)) {
-    const rel = path.relative(path.resolve(rootPath), path.resolve(trimmed));
-    return rel.replace(/^\/+/, "");
+  const rootResolved = fs.existsSync(rootPath) ? fs.realpathSync(rootPath) : path.resolve(rootPath);
+  const candidate = path.isAbsolute(trimmed) ? path.resolve(trimmed) : path.resolve(rootResolved, trimmed);
+  const resolvedCandidate = fs.existsSync(candidate) ? fs.realpathSync(candidate) : candidate;
+  const rel = path.relative(rootResolved, resolvedCandidate);
+  if (rel.startsWith("..") || path.isAbsolute(rel)) {
+    throw new Error(`文件锁路径越界（必须位于当前项目目录内）：${relOrAbs}`);
   }
-  return trimmed.replace(/^\.\//, "").replace(/^\/+/, "");
+  // Canonical POSIX-style relative path without trailing slash
+  return rel.split(path.sep).join("/").replace(/^\.\//, "").replace(/^\/+|\/+$/g, "");
 }
 
 /**
- * Optionally mirror hybrid Gemini + GPT roster into Antigravity Swarm's native plan.json
- * when the Swarm coordinator provides a valid planPath inside its brain/.system_generated/swarm/ folder.
+ * Bidirectional overlap check: locking "scripts" conflicts with "scripts/01_did.py" and vice versa.
+ */
+export function lockPathsOverlap(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  return a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+}
+
+/**
+ * Strictly opt-in mirror into Antigravity Swarm's native plan.json.
+ * Enforces strict path containment under ~/.gemini/antigravity/brain/<convId>/.system_generated/swarm/plan.json
+ * (or test override via DUO_TEAM_SWARM_BRAIN_ROOT).
  */
 export function syncSwarmOverviewPlan(state: SwarmSessionState): { synced: boolean; reason?: string } {
-  if (!state.planPath) return { synced: false, reason: "未设置 planPath" };
+  if (!state.planPath) return { synced: false, reason: "未设置 planPath（默认解耦，仅显式指定时写入）" };
   try {
     const resolved = path.resolve(state.planPath);
-    if (!resolved.includes(".system_generated") || !resolved.endsWith("plan.json")) {
-      return { synced: false, reason: "planPath 必须指向 Antigravity Swarm 的 .system_generated/swarm/plan.json" };
+    const allowedBrainRoot = path.resolve(
+      process.env.DUO_TEAM_SWARM_BRAIN_ROOT || path.join(os.homedir(), ".gemini", "antigravity", "brain")
+    );
+    const rel = path.relative(allowedBrainRoot, resolved).split(path.sep).join("/");
+    if (
+      rel.startsWith("..") ||
+      path.isAbsolute(rel) ||
+      !/^[a-zA-Z0-9_-]+\/\.system_generated\/swarm\/plan\.json$/.test(rel)
+    ) {
+      return {
+        synced: false,
+        reason: `安全拦截：planPath 必须严格位于 ${allowedBrainRoot}/<conversation-id>/.system_generated/swarm/plan.json`,
+      };
     }
     const tasks: Record<string, string> = {};
     const geminiIds: string[] = [];

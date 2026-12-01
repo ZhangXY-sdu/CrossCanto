@@ -14,10 +14,10 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-0.5.0-4f46e5?style=flat-square" alt="Version" />
+  <img src="https://img.shields.io/badge/Version-0.6.0-4f46e5?style=flat-square" alt="Version" />
   <img src="https://img.shields.io/badge/Extra%20API%20Cost-%240-10b981?style=flat-square" alt="Zero Extra API Cost" />
   <img src="https://img.shields.io/badge/Multi--Agent-Gemini%20Swarm%20%C3%97%20GPT%20Codex-6366f1?style=flat-square" alt="Hybrid Swarm" />
-  <img src="https://img.shields.io/badge/MCP%20Tools-32%20Ready-0ea5e9?style=flat-square" alt="32 MCP Tools" />
+  <img src="https://img.shields.io/badge/MCP%20Tools-35%20Ready-0ea5e9?style=flat-square" alt="35 MCP Tools" />
   <img src="https://img.shields.io/badge/Node-%3E%3D22.5%20(node%3Asqlite)-339933?style=flat-square" alt="Node 22.5+" />
   <img src="https://img.shields.io/badge/License-MIT-f59e0b?style=flat-square" alt="MIT License" />
 </p>
@@ -27,14 +27,14 @@
 ## Table of Contents
 
 1. [One-Prompt AI Installation (Easiest Way!)](#1-one-prompt-ai-installation-easiest-way)
-2. [Highlights & Core Capabilities (v0.5.0)](#2-highlights--core-capabilities-v050)
+2. [Highlights & Core Capabilities (v0.6.0)](#2-highlights--core-capabilities-v060)
 3. [Design Philosophy, Compliance & Multi-Tier Subscription Matrix](#3-design-philosophy-compliance--multi-tier-subscription-matrix)
 4. [Technical Architecture & Engineering Roadmap](#4-technical-architecture--engineering-roadmap)
 5. [The 6 Collaboration Modes — Comparison & Ready-to-Use Prompts](#5-the-6-collaboration-modes--comparison--ready-to-use-prompts)
 6. [Complete Usage Guide (Workbench Tabs / Swarm Bridge / Built-In Previewer / Isolation / Custom Workflows)](#6-complete-usage-guide-workbench-tabs--swarm-bridge--built-in-previewer--isolation--custom-workflows)
 7. [Real-World Playbooks (Research / Engineering / Slides & Visual Inspection)](#7-real-world-playbooks-research--engineering--slides--visual-inspection)
 8. [Custom Workflow JSON Schema](#8-custom-workflow-json-schema)
-9. [Complete Reference of All 32 MCP Tools](#9-complete-reference-of-all-32-mcp-tools)
+9. [Complete Reference of All 35 MCP Tools](#9-complete-reference-of-all-35-mcp-tools)
 10. [Project Layout, Testing, Security & FAQ](#10-project-layout-testing-security--faq)
 
 ---
@@ -65,21 +65,19 @@ cd duo-team
 ./install.sh
 ```
 
-Refresh plugins in **Antigravity → Plugins Manager** (or restart Antigravity once) and all **32 MCP tools** + the embedded workbench will be live.
+Refresh plugins in **Antigravity → Plugins Manager** (or restart Antigravity once) and all **35 MCP tools** + the embedded workbench will be live.
 
 ---
 
-## 2. Highlights & Core Capabilities (v0.5.0)
+## 2. Highlights & Core Capabilities (v0.6.0)
 
-- **$0 Extra API Cost · Official Protocols Only**: Antigravity stays the human-initiated interactive host while `codex app-server --listen stdio://` explicitly strips `OPENAI_API_KEY` and `CODEX_API_KEY`, reusing your existing Google AI & ChatGPT subscriptions cleanly.
-- **True Multi-Gemini × Multi-GPT Hybrid Swarm Bridge**: Connects Antigravity's native `/swarm` (multiple Gemini workers on a shared board) with Duo-Team (multiple GPT/Codex subagents) via `team_swarm_sync` and `team_swarm_relay` — complete with **atomic cross-model file write locks**, Swarm Overview `plan.json` mirroring, and ready-to-post board digests with `Screenshot:` lines.
-- **Codex-Style Detailed Thinking & Execution Trace**: Streams real official `codex app-server` events (`reasoning`, `commandExecution` + `outputDelta`, `fileChange` + unified `diff`, `imageView` showing **which image GPT is looking at**, `imageGeneration`, `mcpToolCall`, `webSearch`, `plan`) with cold/hot separation (`ui_thread_activity_detail`) so polling stays fast and crisp.
-- **Built-In Multi-Format Artifact Previewer**: Click **Preview** on any GPT deliverable, viewed image, task artifact, or workspace file to inspect it directly inside the workbench:
-  - **Images** (`.png/.jpg/.webp/.svg/.gif`), **PowerPoint** (`.pptx` cover thumbnail + interactive slide-by-slide deck & speaker notes), **Word** (`.docx` headings/paragraphs/tables), **PDF** (rendered PNG page flipper + extracted text), **LaTeX** (`.tex` outline + clickable figure previews + 1-click compiled PDF preview), and **Spreadsheets** (`.csv/.tsv/.xlsx` scrollable table preview) — hardened with strict workspace `realpath` confinement, sensitive file blacklist (`.env`/keys), Zip Bomb limits, and 256KB bounded text reads.
-- **Strict Multi-Project Isolation + Multiple Topics in One Folder**: Eliminates cross-project mixing. Rejects ambiguous writes without `project` when multiple projects exist, auto-creates isolated projects for new `cwd` directories, and supports multiple fully isolated project ledgers inside the **same directory** (`.duo-team/projects/<id>/`) with per-project GPT squads, approvals, and scoped broadcasts.
-- **Multi-Tier Subscription Adaptation**: Auto-detects `ChatGPT Go / Plus / Pro / Team / Edu / Enterprise` and dual rate-limit windows (e.g., 5-hour rolling + 7-day cap), paired with `Google AI Free / Pro / Ultra / Workspace` for 1-click concurrency, effort clamping, and delegation tuning.
-- **Visual Custom Workflow Builder & 6-Mode Cards**: Understand all 6 modes in 1–2 sentences right inside the UI, and assemble reusable Custom Workflows visually (with 3 starter templates and clickable dependency chips — zero manual JSON required).
-- **Dual-Speed Incremental Auto-Sync (1.2s / 3s + `knownRevision`)**: Skips unchanged polls (<50 bytes), pauses on hidden tabs, keeps newest/running GPT threads pinned at the top with collapsible completed outputs, and uses async non-blocking task verification.
+- **🛡️ VerifyGuard Sandboxed Verification (v0.6.0 P0 Security)**: Replaces raw `shell: true` execution with 3-tier command risk classification (`safe_direct` with `shell: false` argv spawning / `requires_approval` paused for 1-click once or project-whitelist UI approval / `blocked` hard-denying `sudo`, `rm -rf`, `$(...)`, `curl|sh`, `git push`), strips 13 secret env vars, and applies macOS `/usr/bin/sandbox-exec` Seatbelt confinement (no network, no `~/.ssh` or `~/.codex` reads, workspace-only writes).
+- **⚛️ Atomic Task Claiming, Lease Overlap File Locks & Event-Driven Swarm Wakeup**: `team_auto_dispatch` claims ready tasks atomically inside SQLite `BEGIN IMMEDIATE` with `claim_token`, optimistic `version`, and clean rollback on spawn error (stress-tested 5-way concurrent with zero duplicates). Cross-model file locks enforce canonical paths, **bidirectional directory ↔ subfile overlap detection**, 15-min TTL expiration + `renew_locks` heartbeat. `team_swarm_relay(to_swarm)` adds reactive `waitForEvent: true` wakeup + unread queue consumption, while `plan.json` sync is strictly confined to Antigravity's official brain directory.
+- **🔬 AI Research Experiment, Regression & Citation Provenance Ledger (`team_research_log` + UI)**: Purpose-built for empirical papers and scientific research — log hypotheses, methods (DID/IV/RDD/TWFE/ML), datasets, sample sizes, metrics, verdicts, clickable artifacts, and **citation verification statuses (`verified` / `unverified` / `suspicious` + DOI/evidence notes)**, generate side-by-side Markdown comparison tables, and export reproducible audit reports.
+- **🌿 Git Worktree Diff Reviewer & Conflict-Safe Merge Wizard (`team_worktree_manage` + UI)**: Inspect parallel agent worktrees, review bounded unified diffs inline, safely merge via `--no-ff` or `--squash` with **automatic `git merge --abort` rollback on conflicts** (listing exact conflicting files), and clean up worktrees + branches in 1 click.
+- **$0 Extra API Cost · Official Protocols Only**: Antigravity stays the human-initiated interactive host while `codex app-server --listen stdio://` explicitly strips `OPENAI_API_KEY` and `CODEX_API_KEY`.
+- **True Multi-Gemini × Multi-GPT Hybrid Swarm Bridge + Codex Rich Trace + Multi-Format Previewer**: Real-time `reasoning`, `commandExecution`, `fileChange` diffs, `imageView`, and built-in secure previewing for **Images, PPTX, DOCX, PDF, LaTeX, and CSV/XLSX**.
+- **Strict Multi-Project Isolation + Multi-Tier Subscription Adaptation + Visual Custom Workflows**: Isolated ledgers per topic even inside the same directory (`.duo-team/projects/<id>/`), full Google × ChatGPT subscription tier adaptation, and 1.2s/3s incremental `knownRevision` auto-sync.
 
 ---
 
@@ -104,10 +102,10 @@ flowchart TB
 
     subgraph AGY["Google Antigravity Host (Google AI Free / Pro / Ultra / Workspace)"]
         Gemini["🧠 Gemini Lead + /swarm Multi-Gemini Workers"]
-        UI["🎨 Duo-Team Embedded MCP App Workbench (v0.5.0)\n(React 19 Single-File · 1.2s/3s Incremental Sync · Preview Modal)"]
+        UI["🎨 Duo-Team Embedded MCP App Workbench (v0.6.0)\n(React 19 Single-File · Research Ledger · Worktree Merge · Preview Modal)"]
     end
 
-    subgraph Server["Duo-Team MCP Server (Node >= 22.5 · 32 Tools)"]
+    subgraph Server["Duo-Team MCP Server (Node >= 22.5 · 35 Tools)"]
         SwarmBridge["🐝 Hybrid Swarm Bridge\n(team_swarm_sync / team_swarm_relay / Atomic File Locks)"]
         Scheduler["⚡ Intelligent DAG Scheduler & Async Self-Heal\n(Cycle Check / Kahn Waves / Critical Path / Slot Limiter)"]
         Previewer["👁️ Multi-Format Secure Previewer\n(Image / PPTX / DOCX / PDF / LaTeX / CSV · Traversal & Zip Guards)"]
@@ -124,7 +122,7 @@ flowchart TB
 
     User <--> Gemini
     User <--> UI
-    Gemini <-->|32 MCP Tools| Server
+    Gemini <-->|35 MCP Tools| Server
     UI <-->|MCP App + knownRevision| Server
     SwarmBridge --> Ledger
     SwarmBridge --> Bridge
@@ -198,16 +196,16 @@ Stored in `<workspace>/.duo-team/workflows/<presetId>.json` (generated automatic
 
 ---
 
-## 9. Complete Reference of All 32 MCP Tools
+## 9. Complete Reference of All 35 MCP Tools
 
 <details>
-<summary>Expand all 32 registered MCP tools</summary>
+<summary>Expand all 35 registered MCP tools</summary>
 
 - **Codex Control & Squads (7)**: `codex_status`, `codex_spawn`, `codex_spawn_batch`, `codex_broadcast`, `codex_wait`, `codex_message`, `codex_control` (`interrupt`, `approve`, `approve_session`, `decline`, `cancel`)
-- **Hybrid Swarm Bridge (2)**: `team_swarm_sync` (`register`, `update_member`, `status`, `sync_overview`, `claim_files`, `release_files`), `team_swarm_relay` (`to_gpt`, `to_swarm`)
-- **Ledger, DAG Scheduling & Workflows (10)**: `team_project_init` (`forceNew`), `team_board_read`, `team_task_upsert`, `team_message_post` (`plan`, `challenge`, `proposal`, `review`, `rework`, `rebuttal`, `verdict`, `human_note`, `system`), `team_verify_task`, `team_schedule_plan`, `team_auto_dispatch`, `team_self_heal`, `team_workflow_preset`, `open_workbench`
+- **Hybrid Swarm Bridge (2)**: `team_swarm_sync` (`register`, `update_member`, `status`, `sync_overview`, `claim_files`, `renew_locks`, `release_files`), `team_swarm_relay` (`to_gpt`, `to_swarm` with `waitForEvent` & `onlyUnread`)
+- **Ledger, DAG Scheduling, Research & Worktree Merge (12)**: `team_project_init` (`forceNew`), `team_board_read`, `team_task_upsert`, `team_message_post`, `team_verify_task` (VerifyGuard sandbox + whitelist), `team_schedule_plan`, `team_auto_dispatch` (atomic SQLite claim + rollback), `team_self_heal`, `team_workflow_preset`, `team_research_log` (`add`, `list`, `compare`, `verify_citation`, `export_md`), `team_worktree_manage` (`list`, `diff`, `merge`, `cleanup`), `open_workbench`
 - **Memory & Workspace Intelligence (4)**: `team_memory`, `team_memory_search`, `team_memory_add`, `team_project_map`
-- **Embedded Workbench App-Only Tools (9)**: `ui_dashboard_state` (`knownRevision`), `ui_update_model_config`, `ui_human_decision`, `ui_check_codex_update`, `ui_upgrade_codex_cli`, `ui_toggle_pin_file`, `ui_workspace_inspect`, `ui_thread_activity_detail`, `ui_preview_artifact`
+- **Embedded Workbench App-Only Tools (10)**: `ui_dashboard_state` (`knownRevision`), `ui_update_model_config`, `ui_human_decision`, `ui_approve_verify`, `ui_check_codex_update`, `ui_upgrade_codex_cli`, `ui_toggle_pin_file`, `ui_workspace_inspect`, `ui_thread_activity_detail`, `ui_preview_artifact`
 
 </details>
 
@@ -218,12 +216,12 @@ Stored in `<workspace>/.duo-team/workflows/<presetId>.json` (generated automatic
 ```bash
 npm run typecheck   # Type-check server + React UI
 npm run build       # Compile TypeScript server + single-file Vite workbench HTML
-npm test            # Run all 13 automated tests (ledger, bridge, 6 modes, subscriptions, isolation, Swarm & previewer security)
+npm test            # Run all 17 automated tests (VerifyGuard, 5-way concurrency stress, lease locks, event wakeup, Research Ledger, real Git Worktree merge, 6 modes & isolation)
 ```
 
-- **Zero Credential Handling**: Never requests or stores API keys/OAuth tokens; strips `OPENAI_API_KEY` & `CODEX_API_KEY` on Codex spawn.
+- **Zero Credential Handling & VerifyGuard Sandbox**: Never requests or stores API keys/OAuth tokens; strips 13 secret env vars on verification and applies `shell: false` direct argv execution + macOS Seatbelt confinement + human approval gates.
 - **Hardened Built-In Previewer**: Strict `realpath` workspace containment, sensitive file blacklist (`.env`, `*.pem`, `*.key`, `id_rsa*`), Zip Bomb entry/byte caps, 256KB bounded text reads, and script-safe SVG `<img>` rendering.
-- **Roadmap**: v0.5.0 ships Hybrid Swarm Bridge + Codex Step Trace + Multi-Format Previewer + Strict Project Isolation + P0 Stability Hardening; v0.6.0 targets interactive Git Worktree diff/merge wizard & paginated large-feed streaming.
+- **Roadmap**: v0.6.0 ships VerifyGuard Sandboxed Verification, Atomic Task Claiming, Lease Overlap File Locks, Event-Driven GPT→Swarm Wakeup, AI Research Experiment & Citation Ledger, and Git Worktree Diff/Safe-Merge Wizard; v0.7.0 targets cross-restart crash recovery & public multi-agent collaboration benchmarks.
 
 ---
 

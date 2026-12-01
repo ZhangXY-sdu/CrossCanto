@@ -1,11 +1,12 @@
 import { DatabaseSync } from "node:sqlite";
 import { createHash, randomUUID } from "node:crypto";
-import { execSync, spawn, spawnSync } from "node:child_process";
+import { execSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import type { ChatGptPlanTier, GooglePlanTier } from "../scheduler/subscriptions.js";
 import {
   createEmptySwarmState,
+  lockPathsOverlap,
   normalizeLockPath,
   type FileLockRecord,
   type SwarmMemberRecord,
@@ -13,6 +14,11 @@ import {
   type SwarmRelayEvent,
   type SwarmSessionState,
 } from "../swarm/bridge.js";
+import {
+  assessVerificationCommand,
+  executeSandboxedVerificationCommand,
+  type VerifyRiskLevel,
+} from "./verify-guard.js";
 
 export type CollaborationMode =
   | "plan_execute"
@@ -125,12 +131,50 @@ export interface VerificationResult {
   exitCode: number | null;
   stdout: string;
   stderr: string;
+  requiresApproval?: boolean;
+  blocked?: boolean;
+  riskLevel?: VerifyRiskLevel;
+  riskReason?: string;
+  sandboxed?: boolean;
   artifacts: Array<{
     path: string;
     exists: boolean;
     sizeBytes: number;
     sha256: string | null;
   }>;
+}
+
+export type CitationStatus = "unverified" | "verified" | "suspicious";
+
+export interface CitationRecord {
+  key: string;
+  citation: string;
+  doi?: string;
+  url?: string;
+  verified: CitationStatus;
+  evidenceNote?: string;
+  checkedAt?: string;
+}
+
+export type ExperimentVerdict = "supported" | "rejected" | "inconclusive" | "baseline" | "robustness";
+
+export interface ExperimentRecord {
+  id: string;
+  title: string;
+  hypothesis: string;
+  method: string;
+  dataset: string;
+  sampleSize: string;
+  scriptPath: string;
+  command: string;
+  metrics: Record<string, string | number | boolean | null>;
+  verdict: ExperimentVerdict;
+  citations: CitationRecord[];
+  artifacts: string[];
+  notes: string;
+  recordedBy: string;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface TaskRecord {
@@ -150,6 +194,10 @@ export interface TaskRecord {
   worktreePath: string | null;
   artifacts: string[];
   lastVerify: VerificationResult | null;
+  claimToken?: string | null;
+  claimedBy?: string | null;
+  leaseExpiresAt?: string | null;
+  version?: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -752,6 +800,10 @@ export class TeamLedger {
         worktree_path TEXT,
         artifacts TEXT NOT NULL DEFAULT '[]',
         last_verify_json TEXT,
+        claim_token TEXT,
+        claimed_by TEXT,
+        lease_expires_at TEXT,
+        version INTEGER NOT NULL DEFAULT 1,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -822,7 +874,8 @@ export class TeamLedger {
         owner_name TEXT NOT NULL,
         engine TEXT NOT NULL DEFAULT 'gemini',
         note TEXT NOT NULL DEFAULT '',
-        claimed_at TEXT NOT NULL
+        claimed_at TEXT NOT NULL,
+        expires_at TEXT
       );
       CREATE TABLE IF NOT EXISTS swarm_relays (
         id TEXT PRIMARY KEY,
@@ -832,14 +885,52 @@ export class TeamLedger {
         summary TEXT NOT NULL,
         artifacts TEXT NOT NULL DEFAULT '[]',
         thread_id TEXT,
+        read_at TEXT,
         created_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS approved_verify_commands (
+        command TEXT PRIMARY KEY,
+        approved_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS experiments (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        hypothesis TEXT NOT NULL DEFAULT '',
+        method TEXT NOT NULL DEFAULT '',
+        dataset TEXT NOT NULL DEFAULT '',
+        sample_size TEXT NOT NULL DEFAULT '',
+        script_path TEXT NOT NULL DEFAULT '',
+        command TEXT NOT NULL DEFAULT '',
+        metrics_json TEXT NOT NULL DEFAULT '{}',
+        verdict TEXT NOT NULL DEFAULT 'inconclusive',
+        citations_json TEXT NOT NULL DEFAULT '[]',
+        artifacts_json TEXT NOT NULL DEFAULT '[]',
+        notes TEXT NOT NULL DEFAULT '',
+        recorded_by TEXT NOT NULL DEFAULT 'Team',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_messages_task_created ON messages(task_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_runs_updated ON runs(updated_at DESC);
       CREATE INDEX IF NOT EXISTS idx_memory_pin_updated ON memory_items(pinned DESC, updated_at DESC);
       CREATE INDEX IF NOT EXISTS idx_swarm_relays_created ON swarm_relays(created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_experiments_updated ON experiments(updated_at DESC);
     `);
+
+    // Safe v0.6.0 schema migrations for existing project databases
+    const ensureCol = (table: string, col: string, ddl: string) => {
+      const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+      if (!cols.some((c) => c.name === col)) {
+        db.exec(`ALTER TABLE ${table} ADD COLUMN ${ddl}`);
+      }
+    };
+    ensureCol("tasks", "claim_token", "claim_token TEXT");
+    ensureCol("tasks", "claimed_by", "claimed_by TEXT");
+    ensureCol("tasks", "lease_expires_at", "lease_expires_at TEXT");
+    ensureCol("tasks", "version", "version INTEGER NOT NULL DEFAULT 1");
+    ensureCol("file_locks", "expires_at", "expires_at TEXT");
+    ensureCol("swarm_relays", "read_at", "read_at TEXT");
     try {
       db.exec(`
         CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
@@ -1299,11 +1390,15 @@ export class TeamLedger {
       : existing.artifacts;
 
     const ts = nowIso();
+    const nextStatus = patch.status ?? existing.status;
+    const clearClaim = patch.status !== undefined && patch.status !== "running";
     db.prepare(
       `UPDATE tasks SET
         title = ?, description = ?, owner = ?, reviewer = ?, depends_on = ?, status = ?,
         acceptance_criteria = ?, verify_command = ?, rework_count = ?, codex_thread_id = ?,
-        worktree_path = ?, artifacts = ?, last_verify_json = ?, updated_at = ?
+        worktree_path = ?, artifacts = ?, last_verify_json = ?,
+        claim_token = ?, claimed_by = ?, lease_expires_at = ?,
+        version = version + 1, updated_at = ?
        WHERE id = ?`
     ).run(
       patch.title ?? existing.title,
@@ -1311,7 +1406,7 @@ export class TeamLedger {
       patch.owner ?? existing.owner,
       patch.reviewer ?? existing.reviewer,
       JSON.stringify(patch.dependsOn ?? existing.dependsOn),
-      patch.status ?? existing.status,
+      nextStatus,
       patch.acceptanceCriteria ?? existing.acceptanceCriteria,
       patch.verifyCommand !== undefined ? patch.verifyCommand : existing.verifyCommand,
       reworkCount,
@@ -1319,6 +1414,9 @@ export class TeamLedger {
       patch.worktreePath !== undefined ? patch.worktreePath : existing.worktreePath,
       JSON.stringify(mergedArtifacts),
       patch.lastVerify !== undefined ? (patch.lastVerify ? JSON.stringify(patch.lastVerify) : null) : (existing.lastVerify ? JSON.stringify(existing.lastVerify) : null),
+      clearClaim ? null : (existing.claimToken ?? null),
+      clearClaim ? null : (existing.claimedBy ?? null),
+      clearClaim ? null : (existing.leaseExpiresAt ?? null),
       ts,
       taskId
     );
@@ -1352,6 +1450,10 @@ export class TeamLedger {
         worktreePath: r.worktree_path ? String(r.worktree_path) : null,
         artifacts: safeJsonParse<string[]>(r.artifacts, []),
         lastVerify: safeJsonParse<VerificationResult | null>(r.last_verify_json, null),
+        claimToken: r.claim_token ? String(r.claim_token) : null,
+        claimedBy: r.claimed_by ? String(r.claimed_by) : null,
+        leaseExpiresAt: r.lease_expires_at ? String(r.lease_expires_at) : null,
+        version: Number(r.version ?? 1),
         createdAt: String(r.created_at),
         updatedAt: String(r.updated_at),
       };
@@ -1360,6 +1462,109 @@ export class TeamLedger {
 
   public getTask(projectId: string, taskId: string): TaskRecord | null {
     return this.listTasks(projectId).find((t) => t.id === taskId) ?? null;
+  }
+
+  /**
+   * Atomically claim up to `limit` ready tasks inside a SQLite BEGIN IMMEDIATE transaction.
+   * Prevents duplicate concurrent dispatch under parallel calls to team_auto_dispatch.
+   */
+  public claimReadyTasks(
+    projectId: string,
+    opts: {
+      owner: AgentActor;
+      limit: number;
+      claimedBy: string;
+      leaseMs?: number;
+      taskIds?: string[];
+    }
+  ): Array<{ task: TaskRecord; claimToken: string; previousStatus: "todo" | "rework" }> {
+    const project = this.getProject(projectId);
+    if (!project) throw new Error(`项目不存在: ${projectId}`);
+    const db = this.getProjectDb(project);
+    const limit = Math.max(0, Math.floor(opts.limit));
+    if (limit === 0) return [];
+
+    const leaseMs = Math.max(5_000, Math.min(24 * 60 * 60 * 1000, opts.leaseMs ?? 30 * 60 * 1000));
+    const ts = nowIso();
+    const expiresAt = new Date(Date.now() + leaseMs).toISOString();
+    const filterSet = opts.taskIds && opts.taskIds.length > 0 ? new Set(opts.taskIds) : null;
+
+    const claimedMeta: Array<{ id: string; claimToken: string; previousStatus: "todo" | "rework" }> = [];
+
+    withTransaction(db, () => {
+      // Reclaim orphaned claims whose lease expired BEFORE any Codex thread was attached (crash mid-dispatch)
+      db.prepare(
+        `UPDATE tasks
+         SET status = CASE WHEN rework_count > 0 THEN 'rework' ELSE 'todo' END,
+             claim_token = NULL, claimed_by = NULL, lease_expires_at = NULL,
+             version = version + 1, updated_at = ?
+         WHERE status = 'running' AND codex_thread_id IS NULL AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?`
+      ).run(ts, ts);
+
+      const rows = db.prepare("SELECT * FROM tasks ORDER BY created_at ASC").all() as Record<string, unknown>[];
+      const doneIds = new Set(rows.filter((r) => r.status === "done").map((r) => String(r.id)));
+
+      const updateStmt = db.prepare(
+        `UPDATE tasks
+         SET status = 'running', claim_token = ?, claimed_by = ?, lease_expires_at = ?, version = version + 1, updated_at = ?
+         WHERE id = ? AND version = ? AND status IN ('todo', 'rework')`
+      );
+
+      for (const r of rows) {
+        if (claimedMeta.length >= limit) break;
+        const id = String(r.id);
+        const status = String(r.status);
+        if (status !== "todo" && status !== "rework") continue;
+        if (String(r.owner) !== opts.owner) continue;
+        if (filterSet && !filterSet.has(id)) continue;
+
+        const dependsOn = safeJsonParse<string[]>(r.depends_on, []);
+        if (!dependsOn.every((dep) => doneIds.has(dep))) continue;
+
+        const token = randomUUID();
+        const ver = Number(r.version ?? 1);
+        const info = updateStmt.run(token, opts.claimedBy, expiresAt, ts, id, ver);
+        if (Number(info.changes ?? 0) === 1) {
+          claimedMeta.push({ id, claimToken: token, previousStatus: status });
+        }
+      }
+    });
+
+    if (claimedMeta.length > 0) this.touchProject(project.id);
+    const allTasks = new Map(this.listTasks(project.id).map((t) => [t.id, t]));
+    return claimedMeta
+      .map((m) => {
+        const task = allTasks.get(m.id);
+        return task ? { task, claimToken: m.claimToken, previousStatus: m.previousStatus } : null;
+      })
+      .filter((x): x is { task: TaskRecord; claimToken: string; previousStatus: "todo" | "rework" } => Boolean(x));
+  }
+
+  /**
+   * Release a previously acquired atomic claim cleanly (e.g. if Codex spawn fails).
+   */
+  public releaseTaskClaim(
+    projectId: string,
+    taskId: string,
+    claimToken: string,
+    fallbackStatus: "todo" | "rework" = "todo"
+  ): boolean {
+    const project = this.getProject(projectId);
+    if (!project) return false;
+    const db = this.getProjectDb(project);
+    const ts = nowIso();
+    const changed = withTransaction(db, () => {
+      const info = db
+        .prepare(
+          `UPDATE tasks
+           SET status = ?, claim_token = NULL, claimed_by = NULL, lease_expires_at = NULL, version = version + 1, updated_at = ?
+           WHERE id = ? AND claim_token = ?`
+        )
+        .run(fallbackStatus, ts, taskId, claimToken);
+      return Number(info.changes ?? 0) === 1;
+    });
+    if (changed) this.touchProject(project.id);
+    return changed;
   }
 
   public postMessage(
@@ -1477,6 +1682,10 @@ export class TeamLedger {
     const project = this.getProject(projectId);
     if (!project) return createEmptySwarmState();
     const db = this.getProjectDb(project);
+    const ts = nowIso();
+    // Auto-purge expired file lock leases
+    db.prepare("DELETE FROM file_locks WHERE expires_at IS NOT NULL AND expires_at <= ?").run(ts);
+
     const sRow = db.prepare("SELECT * FROM swarm_session WHERE id = 1").get() as Record<string, unknown> | undefined;
     const mRows = db.prepare("SELECT * FROM swarm_members ORDER BY updated_at DESC").all() as Record<string, unknown>[];
     const lRows = db.prepare("SELECT * FROM file_locks ORDER BY claimed_at DESC").all() as Record<string, unknown>[];
@@ -1506,6 +1715,7 @@ export class TeamLedger {
         engine: (String(r.engine) === "codex" ? "codex" : "gemini") as "gemini" | "codex",
         note: String(r.note ?? ""),
         claimedAt: String(r.claimed_at),
+        expiresAt: r.expires_at ? String(r.expires_at) : new Date(Date.now() + 15 * 60 * 1000).toISOString(),
       })),
       recentRelays: rRows.map((r) => ({
         id: String(r.id),
@@ -1516,8 +1726,9 @@ export class TeamLedger {
         artifacts: safeJsonParse<string[]>(r.artifacts, []),
         threadId: r.thread_id ? String(r.thread_id) : null,
         createdAt: String(r.created_at),
+        readAt: r.read_at ? String(r.read_at) : null,
       })),
-      updatedAt: sRow ? String(sRow.updated_at) : nowIso(),
+      updatedAt: sRow ? String(sRow.updated_at) : ts,
     };
   }
 
@@ -1606,44 +1817,91 @@ export class TeamLedger {
     ownerName: string,
     engine: "gemini" | "codex",
     paths: string[],
-    note = ""
+    note = "",
+    leaseMs = 15 * 60 * 1000
   ): { ok: boolean; claimed: FileLockRecord[]; conflicts: FileLockRecord[] } {
     const project = this.getProject(projectId);
     if (!project) throw new Error(`项目不存在: ${projectId}`);
     const db = this.getProjectDb(project);
-    const normalized = paths.map((p) => normalizeLockPath(p, project.rootPath)).filter(Boolean);
+    const normalized = [...new Set(paths.map((p) => normalizeLockPath(p, project.rootPath)).filter(Boolean))];
     const ts = nowIso();
+    const boundedLeaseMs = Math.max(200, Math.min(24 * 60 * 60 * 1000, leaseMs));
+    const expiresAt = new Date(Date.now() + boundedLeaseMs).toISOString();
     const conflicts: FileLockRecord[] = [];
     const claimed: FileLockRecord[] = [];
 
     withTransaction(db, () => {
+      // Purge expired lock leases before checking overlaps
+      db.prepare("DELETE FROM file_locks WHERE expires_at IS NOT NULL AND expires_at <= ?").run(ts);
+
+      const allExisting = db.prepare("SELECT * FROM file_locks").all() as Record<string, unknown>[];
+      const conflictKeys = new Set<string>();
       for (const rel of normalized) {
-        const existing = db.prepare("SELECT * FROM file_locks WHERE rel_path = ?").get(rel) as Record<string, unknown> | undefined;
-        if (existing && String(existing.owner_name) !== ownerName) {
-          conflicts.push({
-            relPath: String(existing.rel_path),
-            ownerName: String(existing.owner_name),
-            engine: (String(existing.engine) === "codex" ? "codex" : "gemini"),
-            note: String(existing.note ?? ""),
-            claimedAt: String(existing.claimed_at),
-          });
+        for (const existing of allExisting) {
+          const existingOwner = String(existing.owner_name);
+          if (existingOwner === ownerName) continue;
+          const existingRel = String(existing.rel_path);
+          if (lockPathsOverlap(rel, existingRel)) {
+            const key = `${existingRel}::${existingOwner}`;
+            if (!conflictKeys.has(key)) {
+              conflictKeys.add(key);
+              conflicts.push({
+                relPath: existingRel,
+                ownerName: existingOwner,
+                engine: String(existing.engine) === "codex" ? "codex" : "gemini",
+                note: String(existing.note ?? ""),
+                claimedAt: String(existing.claimed_at),
+                expiresAt: existing.expires_at ? String(existing.expires_at) : expiresAt,
+              });
+            }
+          }
         }
       }
+
       if (conflicts.length === 0) {
         const upsert = db.prepare(
-          `INSERT INTO file_locks (rel_path, owner_name, engine, note, claimed_at)
-           VALUES (?, ?, ?, ?, ?)
-           ON CONFLICT(rel_path) DO UPDATE SET note = excluded.note, claimed_at = excluded.claimed_at`
+          `INSERT INTO file_locks (rel_path, owner_name, engine, note, claimed_at, expires_at)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(rel_path) DO UPDATE SET note = excluded.note, claimed_at = excluded.claimed_at, expires_at = excluded.expires_at`
         );
         for (const rel of normalized) {
-          upsert.run(rel, ownerName, engine, note, ts);
-          claimed.push({ relPath: rel, ownerName, engine, note, claimedAt: ts });
+          upsert.run(rel, ownerName, engine, note, ts, expiresAt);
+          claimed.push({ relPath: rel, ownerName, engine, note, claimedAt: ts, expiresAt });
         }
       }
     });
 
     if (conflicts.length === 0) this.touchProject(project.id);
     return { ok: conflicts.length === 0, claimed, conflicts };
+  }
+
+  public renewFileLocks(
+    projectId: string,
+    ownerName: string,
+    paths?: string[],
+    leaseMs = 15 * 60 * 1000
+  ): FileLockRecord[] {
+    const project = this.getProject(projectId);
+    if (!project) throw new Error(`项目不存在: ${projectId}`);
+    const db = this.getProjectDb(project);
+    const ts = nowIso();
+    const boundedLeaseMs = Math.max(200, Math.min(24 * 60 * 60 * 1000, leaseMs));
+    const expiresAt = new Date(Date.now() + boundedLeaseMs).toISOString();
+
+    withTransaction(db, () => {
+      db.prepare("DELETE FROM file_locks WHERE expires_at IS NOT NULL AND expires_at <= ?").run(ts);
+      if (paths && paths.length > 0) {
+        const stmt = db.prepare("UPDATE file_locks SET expires_at = ? WHERE rel_path = ? AND owner_name = ?");
+        for (const p of paths) {
+          const rel = normalizeLockPath(p, project.rootPath);
+          if (rel) stmt.run(expiresAt, rel, ownerName);
+        }
+      } else {
+        db.prepare("UPDATE file_locks SET expires_at = ? WHERE owner_name = ?").run(expiresAt, ownerName);
+      }
+    });
+    this.touchProject(project.id);
+    return this.getSwarmState(project.id).fileLocks.filter((l) => l.ownerName === ownerName);
   }
 
   public releaseFileLocks(projectId: string, ownerName: string, paths?: string[]): number {
@@ -1676,6 +1934,7 @@ export class TeamLedger {
       summary: string;
       artifacts?: string[];
       threadId?: string | null;
+      markRead?: boolean;
     }
   ): SwarmRelayEvent {
     const project = this.getProject(projectId);
@@ -1683,9 +1942,10 @@ export class TeamLedger {
     const db = this.getProjectDb(project);
     const id = `SW-${randomUUID().slice(0, 6).toUpperCase()}`;
     const ts = nowIso();
+    const readAt = input.markRead ? ts : null;
     db.prepare(
-      `INSERT INTO swarm_relays (id, direction, from_member, to_target, summary, artifacts, thread_id, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO swarm_relays (id, direction, from_member, to_target, summary, artifacts, thread_id, read_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       id,
       input.direction,
@@ -1694,6 +1954,7 @@ export class TeamLedger {
       input.summary,
       JSON.stringify(input.artifacts ?? []),
       input.threadId ?? null,
+      readAt,
       ts
     );
     this.touchProject(project.id);
@@ -1706,7 +1967,53 @@ export class TeamLedger {
       artifacts: input.artifacts ?? [],
       threadId: input.threadId ?? null,
       createdAt: ts,
+      readAt,
     };
+  }
+
+  public listUnreadSwarmRelays(
+    projectId: string,
+    direction?: SwarmRelayEvent["direction"]
+  ): SwarmRelayEvent[] {
+    const project = this.getProject(projectId);
+    if (!project) return [];
+    const db = this.getProjectDb(project);
+    const rows = (
+      direction
+        ? db
+            .prepare("SELECT * FROM swarm_relays WHERE read_at IS NULL AND direction = ? ORDER BY created_at ASC LIMIT 50")
+            .all(direction)
+        : db
+            .prepare("SELECT * FROM swarm_relays WHERE read_at IS NULL ORDER BY created_at ASC LIMIT 50")
+            .all()
+    ) as Record<string, unknown>[];
+    return rows.map((r) => ({
+      id: String(r.id),
+      direction: String(r.direction) as SwarmRelayEvent["direction"],
+      fromMember: String(r.from_member),
+      toTarget: String(r.to_target),
+      summary: String(r.summary),
+      artifacts: safeJsonParse<string[]>(r.artifacts, []),
+      threadId: r.thread_id ? String(r.thread_id) : null,
+      createdAt: String(r.created_at),
+      readAt: r.read_at ? String(r.read_at) : null,
+    }));
+  }
+
+  public markSwarmRelaysRead(projectId: string, ids: string[]): number {
+    const project = this.getProject(projectId);
+    if (!project || ids.length === 0) return 0;
+    const db = this.getProjectDb(project);
+    const ts = nowIso();
+    let updated = 0;
+    withTransaction(db, () => {
+      const stmt = db.prepare("UPDATE swarm_relays SET read_at = ? WHERE id = ? AND read_at IS NULL");
+      for (const id of ids) {
+        updated += Number(stmt.run(ts, id).changes ?? 0);
+      }
+    });
+    if (updated > 0) this.touchProject(project.id);
+    return updated;
   }
 
   public saveRun(projectId: string, run: PersistedRunRecord): void {
@@ -1759,71 +2066,127 @@ export class TeamLedger {
     }));
   }
 
-  public async runVerification(projectId: string, taskId: string, overrideCommand?: string): Promise<VerificationResult> {
+  public isVerifyCommandApproved(projectId: string, command: string): boolean {
+    const project = this.getProject(projectId);
+    if (!project) return false;
+    const db = this.getProjectDb(project);
+    const trimmed = command.trim();
+    if (!trimmed) return true;
+    const row = db.prepare("SELECT command FROM approved_verify_commands WHERE command = ?").get(trimmed);
+    return Boolean(row);
+  }
+
+  public approveVerifyCommand(projectId: string, command: string): void {
+    const project = this.getProject(projectId);
+    if (!project) throw new Error(`项目不存在: ${projectId}`);
+    const db = this.getProjectDb(project);
+    const trimmed = command.trim();
+    if (!trimmed) return;
+    db.prepare(
+      `INSERT INTO approved_verify_commands (command, approved_at) VALUES (?, ?)
+       ON CONFLICT(command) DO UPDATE SET approved_at = excluded.approved_at`
+    ).run(trimmed, nowIso());
+    this.touchProject(project.id);
+  }
+
+  public listApprovedVerifyCommands(projectId: string): Array<{ command: string; approvedAt: string }> {
+    const project = this.getProject(projectId);
+    if (!project) return [];
+    const db = this.getProjectDb(project);
+    const rows = db.prepare("SELECT * FROM approved_verify_commands ORDER BY approved_at DESC").all() as Record<string, unknown>[];
+    return rows.map((r) => ({ command: String(r.command), approvedAt: String(r.approved_at) }));
+  }
+
+  public async runVerification(
+    projectId: string,
+    taskId: string,
+    opts?: string | { overrideCommand?: string; approveOnce?: boolean; approveAlways?: boolean }
+  ): Promise<VerificationResult> {
     const project = this.getProject(projectId);
     if (!project) throw new Error(`项目不存在: ${projectId}`);
     const task = this.getTask(project.id, taskId);
     if (!task) throw new Error(`任务不存在: ${taskId}`);
 
+    const overrideCommand = typeof opts === "string" ? opts : opts?.overrideCommand;
+    const approveOnce = typeof opts === "object" && Boolean(opts?.approveOnce);
+    const approveAlways = typeof opts === "object" && Boolean(opts?.approveAlways);
+
     const cwd = task.worktreePath && fs.existsSync(task.worktreePath) ? task.worktreePath : project.rootPath;
     const realCwd = fs.realpathSync(cwd);
     const command = overrideCommand ?? task.verifyCommand;
+    const trimmedCmd = command?.trim() ?? "";
     let exitCode: number | null = null;
     let stdout = "";
     let stderr = "";
     let cmdPassed = true;
+    let riskLevel: VerifyRiskLevel | undefined;
+    let riskReason: string | undefined;
+    let sandboxed = false;
 
-    // Non-blocking async command execution (fixes P0-4 main-thread freeze!)
-    if (command && command.trim()) {
-      const cmdRes = await new Promise<{ exitCode: number; stdout: string; stderr: string }>((resolve) => {
-        const child = spawn(command, {
-          cwd: realCwd,
-          shell: true,
-          stdio: ["ignore", "pipe", "pipe"],
-        });
-        let out = "";
-        let err = "";
-        let settled = false;
-        const done = (code: number) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          resolve({ exitCode: code, stdout: out.slice(-4000), stderr: err.slice(-4000) });
+    if (trimmedCmd) {
+      const assessment = assessVerificationCommand(trimmedCmd);
+      riskLevel = assessment.risk;
+      riskReason = assessment.reason;
+
+      if (assessment.risk === "blocked") {
+        const blockedRes: VerificationResult = {
+          passed: false,
+          checkedAt: nowIso(),
+          command: trimmedCmd,
+          exitCode: 126,
+          stdout: "",
+          stderr: `[安全拦截] ${assessment.reason}。已禁止执行该验收命令。`,
+          blocked: true,
+          requiresApproval: false,
+          riskLevel: "blocked",
+          riskReason: assessment.reason,
+          sandboxed: false,
+          artifacts: [],
         };
-        const timer = setTimeout(() => {
-          err = `${err}\n[timeout] 验证命令超过 120 秒已强行中止`.slice(-4000);
-          try {
-            child.kill("SIGTERM");
-            setTimeout(() => {
-              if (child.exitCode === null) {
-                try {
-                  child.kill("SIGKILL");
-                } catch {
-                  // ignore
-                }
-              }
-            }, 3000).unref();
-          } catch {
-            // ignore
-          }
-          done(124);
-        }, 120_000);
-        timer.unref();
-        child.stdout.on("data", (d: Buffer) => {
-          out = (out + d.toString("utf8")).slice(-8000);
-        });
-        child.stderr.on("data", (d: Buffer) => {
-          err = (err + d.toString("utf8")).slice(-8000);
-        });
-        child.on("error", (e) => {
-          err = (err + e.message).slice(-4000);
-          done(1);
-        });
-        child.on("close", (code) => done(code ?? 1));
+        this.updateTask(project.id, taskId, { status: "awaiting_human", lastVerify: blockedRes });
+        return blockedRes;
+      }
+
+      if (assessment.risk === "requires_approval") {
+        if (approveAlways) {
+          this.approveVerifyCommand(project.id, trimmedCmd);
+        }
+        const approved =
+          approveOnce ||
+          approveAlways ||
+          project.defaultApprovalPolicy === "never" ||
+          this.isVerifyCommandApproved(project.id, trimmedCmd);
+        if (!approved) {
+          const pendingRes: VerificationResult = {
+            passed: false,
+            checkedAt: nowIso(),
+            command: trimmedCmd,
+            exitCode: null,
+            stdout: "",
+            stderr: `[等待人工审批] ${assessment.reason}。请在工作台点击「仅本次放行」或「加入项目白名单」后再运行。`,
+            requiresApproval: true,
+            blocked: false,
+            riskLevel: "requires_approval",
+            riskReason: assessment.reason,
+            sandboxed: false,
+            artifacts: [],
+          };
+          this.updateTask(project.id, taskId, { status: "awaiting_human", lastVerify: pendingRes });
+          return pendingRes;
+        }
+      }
+
+      // Sandboxed, env-sanitized execution (shell=false for safe_direct, macOS Seatbelt when supported)
+      const cmdRes = await executeSandboxedVerificationCommand({
+        command: trimmedCmd,
+        assessment,
+        realCwd,
+        timeoutMs: 120_000,
       });
       exitCode = cmdRes.exitCode;
       stdout = cmdRes.stdout;
       stderr = cmdRes.stderr;
+      sandboxed = cmdRes.sandboxed;
       cmdPassed = exitCode === 0;
     }
 
@@ -1855,15 +2218,314 @@ export class TeamLedger {
     const result: VerificationResult = {
       passed: cmdPassed && artifactsPassed,
       checkedAt: nowIso(),
-      command: command ?? null,
+      command: trimmedCmd || null,
       exitCode,
       stdout,
       stderr,
+      requiresApproval: false,
+      blocked: false,
+      riskLevel,
+      riskReason,
+      sandboxed,
       artifacts: artifactChecks,
     };
 
     this.updateTask(project.id, taskId, { lastVerify: result });
     return result;
+  }
+
+  private mapExperiment(row: Record<string, unknown>): ExperimentRecord {
+    return {
+      id: String(row.id),
+      title: String(row.title),
+      hypothesis: String(row.hypothesis ?? ""),
+      method: String(row.method ?? ""),
+      dataset: String(row.dataset ?? ""),
+      sampleSize: String(row.sample_size ?? ""),
+      scriptPath: String(row.script_path ?? ""),
+      command: String(row.command ?? ""),
+      metrics: safeJsonParse<Record<string, string | number | boolean | null>>(row.metrics_json, {}),
+      verdict: String(row.verdict || "inconclusive") as ExperimentVerdict,
+      citations: safeJsonParse<CitationRecord[]>(row.citations_json, []),
+      artifacts: safeJsonParse<string[]>(row.artifacts_json, []),
+      notes: String(row.notes ?? ""),
+      recordedBy: String(row.recorded_by ?? "Team"),
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  public addExperiment(
+    projectId: string,
+    input: {
+      id?: string;
+      title: string;
+      hypothesis?: string;
+      method?: string;
+      dataset?: string;
+      sampleSize?: string;
+      scriptPath?: string;
+      command?: string;
+      metrics?: Record<string, string | number | boolean | null>;
+      verdict?: ExperimentVerdict;
+      citations?: Array<{
+        key: string;
+        citation: string;
+        doi?: string;
+        url?: string;
+        verified?: CitationStatus;
+        evidenceNote?: string;
+      }>;
+      artifacts?: string[];
+      notes?: string;
+      recordedBy?: string;
+    }
+  ): ExperimentRecord {
+    const project = this.getProject(projectId);
+    if (!project) throw new Error(`项目不存在: ${projectId}`);
+    const db = this.getProjectDb(project);
+    const id = input.id?.trim() || `EXP-${randomUUID().slice(0, 6).toUpperCase()}`;
+    const existing = db.prepare("SELECT * FROM experiments WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+    const ts = nowIso();
+
+    const citations: CitationRecord[] = (input.citations ?? []).map((c) => ({
+      key: c.key.trim() || `REF-${randomUUID().slice(0, 4).toUpperCase()}`,
+      citation: c.citation.trim(),
+      doi: c.doi?.trim() || undefined,
+      url: c.url?.trim() || undefined,
+      verified: c.verified ?? "unverified",
+      evidenceNote: c.evidenceNote?.trim() || undefined,
+      checkedAt: c.verified && c.verified !== "unverified" ? ts : undefined,
+    }));
+    const artifacts = [...new Set((input.artifacts ?? []).map((a) => a.trim()).filter(Boolean))];
+
+    if (existing) {
+      const prev = this.mapExperiment(existing);
+      db.prepare(
+        `UPDATE experiments SET
+           title = ?, hypothesis = ?, method = ?, dataset = ?, sample_size = ?,
+           script_path = ?, command = ?, metrics_json = ?, verdict = ?,
+           citations_json = ?, artifacts_json = ?, notes = ?, recorded_by = ?, updated_at = ?
+         WHERE id = ?`
+      ).run(
+        input.title.trim() || prev.title,
+        input.hypothesis !== undefined ? input.hypothesis.trim() : prev.hypothesis,
+        input.method !== undefined ? input.method.trim() : prev.method,
+        input.dataset !== undefined ? input.dataset.trim() : prev.dataset,
+        input.sampleSize !== undefined ? input.sampleSize.trim() : prev.sampleSize,
+        input.scriptPath !== undefined ? input.scriptPath.trim() : prev.scriptPath,
+        input.command !== undefined ? input.command.trim() : prev.command,
+        JSON.stringify(input.metrics !== undefined ? input.metrics : prev.metrics),
+        input.verdict ?? prev.verdict,
+        JSON.stringify(input.citations !== undefined ? citations : prev.citations),
+        JSON.stringify(input.artifacts !== undefined ? artifacts : prev.artifacts),
+        input.notes !== undefined ? input.notes.trim() : prev.notes,
+        input.recordedBy ?? prev.recordedBy,
+        ts,
+        id
+      );
+    } else {
+      db.prepare(
+        `INSERT INTO experiments (
+           id, title, hypothesis, method, dataset, sample_size, script_path, command,
+           metrics_json, verdict, citations_json, artifacts_json, notes, recorded_by, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        id,
+        input.title.trim(),
+        (input.hypothesis ?? "").trim(),
+        (input.method ?? "").trim(),
+        (input.dataset ?? "").trim(),
+        (input.sampleSize ?? "").trim(),
+        (input.scriptPath ?? "").trim(),
+        (input.command ?? "").trim(),
+        JSON.stringify(input.metrics ?? {}),
+        input.verdict ?? "inconclusive",
+        JSON.stringify(citations),
+        JSON.stringify(artifacts),
+        (input.notes ?? "").trim(),
+        input.recordedBy ?? "Team",
+        ts,
+        ts
+      );
+    }
+    this.touchProject(project.id);
+    return this.getExperiment(project.id, id)!;
+  }
+
+  public listExperiments(projectId: string, opts?: { verdict?: string; limit?: number }): ExperimentRecord[] {
+    const project = this.getProject(projectId);
+    if (!project) return [];
+    const db = this.getProjectDb(project);
+    const limit = Math.min(Math.max(opts?.limit ?? 50, 1), 200);
+    const rows = (
+      opts?.verdict && opts.verdict !== "all"
+        ? db.prepare("SELECT * FROM experiments WHERE verdict = ? ORDER BY updated_at DESC LIMIT ?").all(opts.verdict, limit)
+        : db.prepare("SELECT * FROM experiments ORDER BY updated_at DESC LIMIT ?").all(limit)
+    ) as Record<string, unknown>[];
+    return rows.map((r) => this.mapExperiment(r));
+  }
+
+  public getExperiment(projectId: string, experimentId: string): ExperimentRecord | null {
+    const project = this.getProject(projectId);
+    if (!project) return null;
+    const db = this.getProjectDb(project);
+    const row = db.prepare("SELECT * FROM experiments WHERE id = ?").get(experimentId) as Record<string, unknown> | undefined;
+    return row ? this.mapExperiment(row) : null;
+  }
+
+  public verifyExperimentCitation(
+    projectId: string,
+    experimentId: string,
+    citationKey: string,
+    patch: { verified: CitationStatus; doi?: string; url?: string; evidenceNote?: string; citation?: string }
+  ): ExperimentRecord {
+    const exp = this.getExperiment(projectId, experimentId);
+    if (!exp) throw new Error(`实验记录不存在: ${experimentId}`);
+    const ts = nowIso();
+    let found = false;
+    const nextCitations = exp.citations.map((c) => {
+      if (c.key.toLowerCase() !== citationKey.trim().toLowerCase()) return c;
+      found = true;
+      return {
+        ...c,
+        citation: patch.citation?.trim() || c.citation,
+        doi: patch.doi !== undefined ? patch.doi.trim() || undefined : c.doi,
+        url: patch.url !== undefined ? patch.url.trim() || undefined : c.url,
+        verified: patch.verified,
+        evidenceNote: patch.evidenceNote !== undefined ? patch.evidenceNote.trim() : c.evidenceNote,
+        checkedAt: ts,
+      };
+    });
+    if (!found) {
+      nextCitations.push({
+        key: citationKey.trim(),
+        citation: patch.citation?.trim() || citationKey.trim(),
+        doi: patch.doi?.trim() || undefined,
+        url: patch.url?.trim() || undefined,
+        verified: patch.verified,
+        evidenceNote: patch.evidenceNote?.trim() || undefined,
+        checkedAt: ts,
+      });
+    }
+    const project = this.getProject(projectId)!;
+    const db = this.getProjectDb(project);
+    db.prepare("UPDATE experiments SET citations_json = ?, updated_at = ? WHERE id = ?").run(
+      JSON.stringify(nextCitations),
+      ts,
+      experimentId
+    );
+    this.touchProject(project.id);
+    return this.getExperiment(project.id, experimentId)!;
+  }
+
+  public compareExperimentsMarkdown(projectId: string, experimentIds?: string[]): { markdown: string; experiments: ExperimentRecord[] } {
+    const all = this.listExperiments(projectId, { limit: 100 });
+    const selected =
+      experimentIds && experimentIds.length > 0
+        ? experimentIds.map((id) => all.find((e) => e.id === id)).filter((e): e is ExperimentRecord => Boolean(e))
+        : all.slice(0, 12);
+
+    if (selected.length === 0) {
+      return { markdown: "暂无可对比的科研实验/回归记录。", experiments: [] };
+    }
+
+    const metricKeys: string[] = [];
+    for (const exp of selected) {
+      for (const k of Object.keys(exp.metrics)) {
+        if (!metricKeys.includes(k)) metricKeys.push(k);
+      }
+    }
+    const headers = ["ID", "实验/回归名称", "识别方法", "数据集 / 样本", ...metricKeys, "结论", "文献核验"];
+    const sep = headers.map(() => "---");
+    const esc = (v: unknown) => String(v ?? "—").replace(/\|/g, "\\|").replace(/\n/g, " ");
+
+    const verdictLabel: Record<ExperimentVerdict, string> = {
+      supported: "✅ 支持假设",
+      rejected: "❌ 证伪/拒绝",
+      inconclusive: "⚠️ 待定",
+      baseline: "📌 基准回归",
+      robustness: "🛡️ 稳健性检验",
+    };
+
+    const rows = selected.map((e) => {
+      const verifiedCount = e.citations.filter((c) => c.verified === "verified").length;
+      const suspiciousCount = e.citations.filter((c) => c.verified === "suspicious").length;
+      const citeCell =
+        e.citations.length === 0
+          ? "—"
+          : `${verifiedCount}/${e.citations.length} 已核验${suspiciousCount > 0 ? ` (${suspiciousCount} 存疑)` : ""}`;
+      return [
+        `\`${e.id}\``,
+        e.title,
+        e.method || "—",
+        [e.dataset, e.sampleSize].filter(Boolean).join(" · ") || "—",
+        ...metricKeys.map((k) => (e.metrics[k] !== undefined && e.metrics[k] !== null ? String(e.metrics[k]) : "—")),
+        verdictLabel[e.verdict] ?? e.verdict,
+        citeCell,
+      ].map(esc);
+    });
+
+    const lines = [
+      `| ${headers.join(" | ")} |`,
+      `| ${sep.join(" | ")} |`,
+      ...rows.map((r) => `| ${r.join(" | ")} |`),
+    ];
+    return { markdown: lines.join("\n"), experiments: selected };
+  }
+
+  public exportExperimentsMarkdown(
+    projectId: string,
+    relOutPath?: string
+  ): { path: string; markdown: string; count: number } {
+    const project = this.getProject(projectId);
+    if (!project) throw new Error(`项目不存在: ${projectId}`);
+    this.getProjectDb(project);
+    const { markdown: tableMd, experiments } = this.compareExperimentsMarkdown(project.id);
+    const lines: string[] = [
+      `# AI 科研实验与证据溯源台账 · ${project.name}`,
+      "",
+      `> 导出时间：${nowIso()} · 共 ${experiments.length} 条实验/回归记录`,
+      "",
+      "## 1. 核心结果横向对比表",
+      "",
+      tableMd,
+      "",
+      "## 2. 实验明细与参考文献核验记录",
+    ];
+    for (const e of experiments) {
+      lines.push("", `### ${e.id} · ${e.title}`);
+      if (e.hypothesis) lines.push(`- **研究假设**：${e.hypothesis}`);
+      if (e.method) lines.push(`- **计量/实验方法**：${e.method}`);
+      if (e.dataset || e.sampleSize) lines.push(`- **数据与样本**：${[e.dataset, e.sampleSize].filter(Boolean).join(" / ")}`);
+      if (e.scriptPath || e.command) lines.push(`- **复现入口**：\`${e.scriptPath || ""}\` ${e.command ? `（命令：\`${e.command}\`）` : ""}`);
+      if (e.artifacts.length > 0) lines.push(`- **产出文件**：${e.artifacts.map((a) => `\`${a}\``).join("、")}`);
+      if (e.notes) lines.push(`- **分析备注**：${e.notes}`);
+      if (e.citations.length > 0) {
+        lines.push("- **参考文献真实性核验**：");
+        for (const c of e.citations) {
+          const icon = c.verified === "verified" ? "✅" : c.verified === "suspicious" ? "🚨" : "⏳";
+          lines.push(
+            `  - ${icon} **[${c.key}]** ${c.citation}${c.doi ? ` (DOI: ${c.doi})` : ""}${c.evidenceNote ? ` — ${c.evidenceNote}` : ""}`
+          );
+        }
+      }
+    }
+
+    const fullMd = `${lines.join("\n")}\n`;
+    let outPath = path.join(this.teamDir(project), "artifacts", "research-ledger.md");
+    if (relOutPath && relOutPath.trim()) {
+      const rootReal = fs.realpathSync(project.rootPath);
+      const candidate = path.resolve(rootReal, relOutPath.trim());
+      const relCheck = path.relative(rootReal, candidate);
+      if (relCheck.startsWith("..") || path.isAbsolute(relCheck)) {
+        throw new Error(`导出路径越界（必须位于项目目录内）：${relOutPath}`);
+      }
+      fs.mkdirSync(path.dirname(candidate), { recursive: true });
+      outPath = candidate;
+    }
+    writeFileAtomic(outPath, fullMd);
+    return { path: outPath, markdown: fullMd, count: experiments.length };
   }
 
   public ensureWorktree(projectId: string, taskId: string): { worktreePath: string; branch: string } {

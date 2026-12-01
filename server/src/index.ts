@@ -16,8 +16,10 @@ import {
 import { cancelUpgradeJob, checkCodexUpdate, getUpgradeJobState, startCodexUpgradeAsync } from "./codex/updater.js";
 import {
   TeamLedger,
+  type CitationStatus,
   type CollaborationMode,
   type CustomWorkflowStage,
+  type ExperimentVerdict,
   type MemoryCategory,
   type MessageKind,
   type RoleModelMap,
@@ -25,6 +27,12 @@ import {
   type TeamLanguage,
 } from "./ledger/store.js";
 import { previewArtifactFile, scanWorkspaceDeliverables } from "./ledger/preview.js";
+import {
+  cleanupWorktree,
+  getWorktreeDiff,
+  listWorktreesStatus,
+  mergeWorktree,
+} from "./ledger/worktree.js";
 import {
   buildProjectTree,
   buildSmartProjectMap,
@@ -142,44 +150,74 @@ export function createDuoTeamServer(options: {
   const threadProjectMap = new Map<string, string>();
   const lastRunPersistAt = new Map<string, number>();
   const lastRunStatus = new Map<string, string>();
+  const projectEventSeq = new Map<string, number>();
   let inFlightSpawns = 0;
 
   // Cache live Codex account/models/rateLimits for 60s so opening the workbench shows real models immediately
   let codexStatusCache: { at: number; data: Awaited<ReturnType<CodexAppServerBridge["getStatus"]>> } | null = null;
   let toolchainCache: ReturnType<typeof probeLocalToolchain> | null = null;
 
-  const bridge =
-    options.bridge ??
-    new CodexAppServerBridge({
-      onThreadUpdate: (snap: ThreadSnapshot) => {
-        const pid = snap.projectId ?? threadProjectMap.get(snap.threadId);
-        if (!pid) return;
-        threadProjectMap.set(snap.threadId, pid);
-        ledger.bumpRevision(pid);
+  const handleThreadUpdate = (snap: ThreadSnapshot) => {
+    const pid = snap.projectId ?? threadProjectMap.get(snap.threadId);
+    if (!pid) return;
+    threadProjectMap.set(snap.threadId, pid);
+    ledger.bumpRevision(pid);
 
-        // Throttle SQLite run persistence to 1200ms per thread, flushing immediately on status transitions (fixes P0-11)
-        const now = Date.now();
-        const prevStatus = lastRunStatus.get(snap.threadId);
-        const prevAt = lastRunPersistAt.get(snap.threadId) ?? 0;
-        const statusChanged = prevStatus !== snap.status;
-        if (!statusChanged && now - prevAt < 1200) return;
+    // Throttle SQLite run persistence to 1200ms per thread, flushing immediately on status transitions
+    const now = Date.now();
+    const prevStatus = lastRunStatus.get(snap.threadId);
+    const prevAt = lastRunPersistAt.get(snap.threadId) ?? 0;
+    const statusChanged = prevStatus !== snap.status;
+    if (!statusChanged && now - prevAt < 1200) return;
 
-        lastRunStatus.set(snap.threadId, snap.status);
-        lastRunPersistAt.set(snap.threadId, now);
-        ledger.saveRun(pid, {
-          threadId: snap.threadId,
-          taskId: snap.taskId,
-          role: snap.role,
-          model: snap.model,
-          effort: snap.effort,
-          cwd: snap.cwd,
-          status: snap.status,
-          lastSummary: snap.reasoningSummary.slice(-1500),
-          finalOutput: snap.latestOutput.slice(-8000),
-          updatedAt: snap.updatedAt,
-        });
-      },
+    lastRunStatus.set(snap.threadId, snap.status);
+    lastRunPersistAt.set(snap.threadId, now);
+    ledger.saveRun(pid, {
+      threadId: snap.threadId,
+      taskId: snap.taskId,
+      role: snap.role,
+      model: snap.model,
+      effort: snap.effort,
+      cwd: snap.cwd,
+      status: snap.status,
+      lastSummary: snap.reasoningSummary.slice(-1500),
+      finalOutput: snap.latestOutput.slice(-8000),
+      updatedAt: snap.updatedAt,
     });
+
+    // Event-driven GPT -> Swarm auto-enqueue on terminal or approval transitions
+    if (statusChanged && (snap.status === "completed" || snap.status === "failed" || snap.status === "waiting_approval")) {
+      projectEventSeq.set(pid, (projectEventSeq.get(pid) ?? 0) + 1);
+      try {
+        const swarm = ledger.getSwarmState(pid);
+        const proj = ledger.getProject(pid);
+        if (proj) {
+          const target = `@${swarm.coordinatorName || "coordinator"}`;
+          const summary =
+            snap.status === "waiting_approval"
+              ? `[待审批] GPT「${snap.role}」请求人工审批：${snap.pendingApprovals[0]?.summary ?? "命令/文件修改"}`
+              : snap.status === "failed"
+                ? `[执行失败] GPT「${snap.role}」：${(snap.lastError || snap.latestOutput || "未知错误").slice(0, 240)}`
+                : `[已完成] GPT「${snap.role}」：${(snap.latestOutput || snap.reasoningSummary || "任务已完成").replace(/\s+/g, " ").trim().slice(0, 260)}`;
+          const artifacts = snap.producedArtifacts.map((a) => path.relative(proj.rootPath, a.path) || a.name).slice(0, 12);
+          ledger.recordSwarmRelay(pid, {
+            direction: "gpt_to_swarm",
+            fromMember: `GPT (${snap.role})`,
+            toTarget: target,
+            summary,
+            artifacts,
+            threadId: snap.threadId,
+            markRead: false,
+          });
+        }
+      } catch {
+        // ignore if project was deleted mid-turn
+      }
+    }
+  };
+
+  const bridge = options.bridge ?? new CodexAppServerBridge();
+  bridge.addThreadListener(handleThreadUpdate);
 
   async function getLiveCodexStatus(forceRefresh = false) {
     const now = Date.now();
@@ -200,7 +238,7 @@ export function createDuoTeamServer(options: {
 
   const server = new McpServer({
     name: "duo-team",
-    version: "0.5.0",
+    version: "0.6.0",
   });
 
   // 1. Native MCP App HTML resource
@@ -298,6 +336,9 @@ export function createDuoTeamServer(options: {
         memoryItems: [],
         pinnedFiles: [],
         workflowPresets: [],
+        experiments: [],
+        worktrees: { isGit: false, baseBranch: "", mainDirtyFiles: 0, worktrees: [] },
+        unreadSwarmEventCount: 0,
         schedule,
         codex: {
           ...codexStatus,
@@ -355,7 +396,10 @@ export function createDuoTeamServer(options: {
       memoryItems: ledger.searchMemoryItems(activeProject.id, { limit: 100 }),
       pinnedFiles: ledger.listPinnedFiles(activeProject.id),
       workflowPresets: ledger.listWorkflowPresets(activeProject.id),
+      experiments: ledger.listExperiments(activeProject.id, { limit: 30 }),
+      worktrees: listWorktreesStatus(activeProject.rootPath, tasks),
       swarm: ledger.getSwarmState(activeProject.id),
+      unreadSwarmEventCount: ledger.listUnreadSwarmRelays(activeProject.id, "gpt_to_swarm").length,
       schedule,
       codex: {
         ...codexStatus,
@@ -1019,19 +1063,25 @@ export function createDuoTeamServer(options: {
   server.registerTool(
     "team_verify_task",
     {
-      title: "Run Deterministic Task Verification",
+      title: "Run Sandboxed Deterministic Task Verification",
       description:
-        "Execute the task's deterministic verification command (pytest, Rscript, stata, latexmk, python check, etc.) and verify all declared artifact files exist with SHA-256 hashes.",
+        "Execute the task's deterministic verification command (pytest, Rscript, stata, latexmk, python check, etc.) inside Duo-Team's command risk guard & sandbox (shell=false direct argv, stripped secrets, macOS Seatbelt). High-risk commands are blocked; custom/inline commands require explicit human approval (approveOnce or approveAlways) unless already whitelisted.",
       inputSchema: {
         project: z.string().optional(),
         taskId: z.string().min(1),
         overrideCommand: z.string().optional(),
+        approveOnce: z.boolean().optional().describe("Approve a requires_approval command for this single run only."),
+        approveAlways: z.boolean().optional().describe("Approve and add a requires_approval command to this project's whitelist."),
       },
       _meta: { ui: { visibility: ["model", "app"] } },
     },
-    async ({ project, taskId, overrideCommand }) => {
+    async ({ project, taskId, overrideCommand, approveOnce, approveAlways }) => {
       const pid = resolveProjectId(ledger, project);
-      const result = await ledger.runVerification(pid, taskId, overrideCommand);
+      const result = await ledger.runVerification(pid, taskId, {
+        overrideCommand,
+        approveOnce,
+        approveAlways,
+      });
       return {
         content: [{ type: "text", text: summarizeText(result) }],
         structuredContent: result as unknown as Record<string, unknown>,
@@ -1299,7 +1349,7 @@ export function createDuoTeamServer(options: {
       }
 
       const runningNow = bridge.listThreads().filter((t) => t.status === "running" || t.status === "waiting_approval").length;
-      const slotsAvailable = Math.max(0, proj.maxParallelCodex - runningNow);
+      const slotsAvailable = Math.max(0, proj.maxParallelCodex - runningNow - inFlightSpawns);
       const maxBatch = Math.min(slotsAvailable, limit ?? slotsAvailable);
 
       const readyCodexTasks = payload.tasks.filter(
@@ -1313,111 +1363,147 @@ export function createDuoTeamServer(options: {
           : "当前没有可自动派发的就绪 Codex 任务。";
         return {
           content: [{ type: "text", text: msg }],
-          structuredContent: { dispatched: [], skippedReason: msg, readyGemini },
+          structuredContent: { dispatched: [], failed: [], skippedReason: msg, readyGemini },
         };
       }
 
       if (maxBatch <= 0) {
-        throw new Error(`已达到最大并行 Subagent 上限（当前运行 ${runningNow}/${proj.maxParallelCodex}）。请等待完成或在工作台调大并行上限。`);
+        throw new Error(`已达到最大并行 Subagent 上限（当前运行 ${runningNow + inFlightSpawns}/${proj.maxParallelCodex}）。请等待完成或在工作台调大并行上限。`);
       }
 
-      const batch = readyCodexTasks.slice(0, maxBatch);
+      // Atomic SQLite BEGIN IMMEDIATE task claim BEFORE spawning Codex (eliminates duplicate concurrent dispatch!)
+      const claimedBatch = ledger.claimReadyTasks(pid, {
+        owner: "codex",
+        limit: maxBatch,
+        claimedBy: "team_auto_dispatch",
+        taskIds: readyCodexTasks.map((t) => t.id),
+      });
+
+      if (claimedBatch.length === 0) {
+        const msg = "所有就绪 Codex 任务已被并发调度器原子认领，本次未重复派发。";
+        return {
+          content: [{ type: "text", text: msg }],
+          structuredContent: { dispatched: [], failed: [], skippedReason: msg, alreadyClaimed: true },
+        };
+      }
+
       const recMap = new Map(schedule.recommendations.map((r) => [r.taskId, r]));
       const pinnedMemories = ledger.searchMemoryItems(pid, { pinnedOnly: true, limit: 12 });
       const pinnedFiles = ledger.listPinnedFiles(pid);
       const projectMap = buildSmartProjectMap(proj.rootPath, 1800);
       const memorySnippet = payload.memory.content.slice(0, 1400);
-      const wantWorktree = useWorktreeForGit ?? batch.length > 1;
+      const wantWorktree = useWorktreeForGit ?? claimedBatch.length > 1;
 
-      const dispatched = await Promise.all(
-        batch.map(async (task) => {
-          let cwd = proj.rootPath;
-          if (wantWorktree) {
-            try {
-              const wt = ledger.ensureWorktree(pid, task.id);
-              cwd = wt.worktreePath;
-            } catch {
-              // Non-git project (e.g. academic paper folder) -> run cleanly in project root
+      inFlightSpawns += claimedBatch.length;
+      const settled = await Promise.allSettled(
+        claimedBatch.map(async ({ task, claimToken, previousStatus }) => {
+          try {
+            let cwd = proj.rootPath;
+            if (wantWorktree) {
+              try {
+                const wt = ledger.ensureWorktree(pid, task.id);
+                cwd = wt.worktreePath;
+              } catch {
+                // Non-git project (e.g. academic paper folder) -> run cleanly in project root
+              }
             }
+
+            const rec = recMap.get(task.id);
+            const resolvedCfg = ledger.resolveCodexConfig({
+              projectId: pid,
+              role: `${task.title} ${task.description}`,
+              requestedModel: rec?.recommendedModel ?? undefined,
+              requestedEffort: rec?.recommendedEffort ?? undefined,
+            });
+
+            const upstreamRefs = task.dependsOn
+              .map((depId) => payload.tasks.find((x) => x.id === depId))
+              .filter((x): x is NonNullable<typeof x> => Boolean(x))
+              .map((x) => `- ${x.id}「${x.title}」产物：${x.artifacts.length ? x.artifacts.join("、") : "见工作区"}`);
+
+            const pinnedMemLines = pinnedMemories.map((m) => `- [${m.category}] ${m.title}：${m.content}`);
+            const pinnedFileLines = pinnedFiles.map((f) => `- ${f.relPath}${f.note ? `（${f.note}）` : ""}`);
+
+            const prompt = [
+              `【Duo-Team 智能波次调度 · 任务 ${task.id}】`,
+              `任务标题：${task.title}`,
+              task.description ? `详细要求：${task.description}` : "",
+              task.acceptanceCriteria ? `验收标准：${task.acceptanceCriteria}` : "",
+              task.verifyCommand ? `自动验收命令：\`${task.verifyCommand}\`（请在交付前自行确认通过）` : "",
+              task.artifacts.length ? `预期交付文件：${task.artifacts.join("、")}` : "",
+              upstreamRefs.length ? `上游依赖完成情况：\n${upstreamRefs.join("\n")}` : "",
+              pinnedFileLines.length ? `用户置顶焦点文件（请优先参考）：\n${pinnedFileLines.join("\n")}` : "",
+              pinnedMemLines.length ? `置顶核心记忆与避坑约束：\n${pinnedMemLines.join("\n")}` : "",
+              `项目结构与符号地图：\n${projectMap.outline}`,
+              memorySnippet ? `共享记忆补充（.duo-team/memory.md）：\n${memorySnippet}` : "",
+              "请全程使用简体中文汇报执行过程、关键结论与文件改动清单。",
+            ]
+              .filter(Boolean)
+              .join("\n\n");
+
+            const snap = await bridge.spawnTask({
+              prompt,
+              cwd,
+              projectId: pid,
+              role: `${task.id} · ${task.title.slice(0, 24)}`,
+              taskId: task.id,
+              model: resolvedCfg.model,
+              effort: resolvedCfg.effort,
+              sandbox: "workspace-write",
+              approvalPolicy: resolvedCfg.approvalPolicy,
+              developerInstructions: buildLanguageDeveloperInstructions(resolvedCfg.language),
+              async: true,
+            });
+
+            threadProjectMap.set(snap.threadId, pid);
+            ledger.saveRun(pid, {
+              threadId: snap.threadId,
+              taskId: task.id,
+              role: snap.role,
+              model: snap.model,
+              effort: snap.effort,
+              cwd: snap.cwd,
+              status: snap.status,
+              lastSummary: "",
+              finalOutput: "",
+              updatedAt: snap.updatedAt,
+            });
+            ledger.updateTask(pid, task.id, { codexThreadId: snap.threadId, status: "running" });
+            ledger.postMessage(pid, {
+              taskId: task.id,
+              fromAgent: "Scheduler (智能调度)",
+              toAgent: `Codex (${snap.model ?? "默认"}${snap.effort ? `/${snap.effort}` : ""})`,
+              kind: "system",
+              content: `已原子认领并派发任务 ${task.id}「${task.title}」\n路由理由：${rec?.reason ?? "默认策略"}`,
+            });
+
+            return { taskId: task.id, threadId: snap.threadId, claimToken, model: snap.model, effort: snap.effort, cwd, reason: rec?.reason };
+          } catch (err) {
+            // Roll back atomic claim so the task is NOT stuck in running if spawn fails
+            ledger.releaseTaskClaim(pid, task.id, claimToken, previousStatus);
+            throw new Error(`任务 ${task.id} 启动失败并已回滚认领: ${err instanceof Error ? err.message : String(err)}`);
+          } finally {
+            inFlightSpawns = Math.max(0, inFlightSpawns - 1);
           }
-
-          const rec = recMap.get(task.id);
-          const resolvedCfg = ledger.resolveCodexConfig({
-            projectId: pid,
-            role: `${task.title} ${task.description}`,
-            requestedModel: rec?.recommendedModel ?? undefined,
-            requestedEffort: rec?.recommendedEffort ?? undefined,
-          });
-
-          const upstreamRefs = task.dependsOn
-            .map((depId) => payload.tasks.find((x) => x.id === depId))
-            .filter((x): x is NonNullable<typeof x> => Boolean(x))
-            .map((x) => `- ${x.id}「${x.title}」产物：${x.artifacts.length ? x.artifacts.join("、") : "见工作区"}`);
-
-          const pinnedMemLines = pinnedMemories.map((m) => `- [${m.category}] ${m.title}：${m.content}`);
-          const pinnedFileLines = pinnedFiles.map((f) => `- ${f.relPath}${f.note ? `（${f.note}）` : ""}`);
-
-          const prompt = [
-            `【Duo-Team 智能波次调度 · 任务 ${task.id}】`,
-            `任务标题：${task.title}`,
-            task.description ? `详细要求：${task.description}` : "",
-            task.acceptanceCriteria ? `验收标准：${task.acceptanceCriteria}` : "",
-            task.verifyCommand ? `自动验收命令：\`${task.verifyCommand}\`（请在交付前自行确认通过）` : "",
-            task.artifacts.length ? `预期交付文件：${task.artifacts.join("、")}` : "",
-            upstreamRefs.length ? `上游依赖完成情况：\n${upstreamRefs.join("\n")}` : "",
-            pinnedFileLines.length ? `用户置顶焦点文件（请优先参考）：\n${pinnedFileLines.join("\n")}` : "",
-            pinnedMemLines.length ? `置顶核心记忆与避坑约束：\n${pinnedMemLines.join("\n")}` : "",
-            `项目结构与符号地图：\n${projectMap.outline}`,
-            memorySnippet ? `共享记忆补充（.duo-team/memory.md）：\n${memorySnippet}` : "",
-            "请全程使用简体中文汇报执行过程、关键结论与文件改动清单。",
-          ]
-            .filter(Boolean)
-            .join("\n\n");
-
-          const snap = await bridge.spawnTask({
-            prompt,
-            cwd,
-            projectId: pid,
-            role: `${task.id} · ${task.title.slice(0, 24)}`,
-            taskId: task.id,
-            model: resolvedCfg.model,
-            effort: resolvedCfg.effort,
-            sandbox: "workspace-write",
-            approvalPolicy: resolvedCfg.approvalPolicy,
-            developerInstructions: buildLanguageDeveloperInstructions(resolvedCfg.language),
-            async: true,
-          });
-
-          threadProjectMap.set(snap.threadId, pid);
-          ledger.saveRun(pid, {
-            threadId: snap.threadId,
-            taskId: task.id,
-            role: snap.role,
-            model: snap.model,
-            effort: snap.effort,
-            cwd: snap.cwd,
-            status: snap.status,
-            lastSummary: "",
-            finalOutput: "",
-            updatedAt: snap.updatedAt,
-          });
-          ledger.updateTask(pid, task.id, { codexThreadId: snap.threadId, status: "running" });
-          ledger.postMessage(pid, {
-            taskId: task.id,
-            fromAgent: "Scheduler (智能调度)",
-            toAgent: `Codex (${snap.model ?? "默认"}${snap.effort ? `/${snap.effort}` : ""})`,
-            kind: "system",
-            content: `已自动派发任务 ${task.id}「${task.title}」\n路由理由：${rec?.reason ?? "默认策略"}`,
-          });
-
-          return { taskId: task.id, threadId: snap.threadId, model: snap.model, effort: snap.effort, cwd, reason: rec?.reason };
         })
       );
 
+      const dispatched = settled
+        .filter((r): r is PromiseFulfilledResult<{ taskId: string; threadId: string; claimToken: string; model: string | null; effort: string | null; cwd: string; reason: string | undefined }> => r.status === "fulfilled")
+        .map((r) => r.value);
+      const failed = settled
+        .filter((r): r is PromiseRejectedResult => r.status === "rejected")
+        .map((r) => (r.reason instanceof Error ? r.reason.message : String(r.reason)));
+
       const refreshed = await buildDashboardPayload(pid, false);
       return {
-        content: [{ type: "text", text: `已自动并发派发 ${dispatched.length} 个就绪 Codex 任务：\n${summarizeText(dispatched)}` }],
-        structuredContent: { dispatched, dashboard: refreshed } as unknown as Record<string, unknown>,
+        content: [
+          {
+            type: "text",
+            text: `已原子并发派发 ${dispatched.length} 个就绪 Codex 任务${failed.length ? `（${failed.length} 个启动失败已回滚）` : ""}：\n${summarizeText({ dispatched, failed })}`,
+          },
+        ],
+        structuredContent: { dispatched, failed, dashboard: refreshed } as unknown as Record<string, unknown>,
       };
     }
   );
@@ -1432,15 +1518,47 @@ export function createDuoTeamServer(options: {
         project: z.string().optional(),
         taskId: z.string().min(1),
         overrideCommand: z.string().optional(),
+        approveOnce: z.boolean().optional(),
+        approveAlways: z.boolean().optional(),
       },
       _meta: { ui: { visibility: ["model", "app"] } },
     },
-    async ({ project, taskId, overrideCommand }) => {
+    async ({ project, taskId, overrideCommand, approveOnce, approveAlways }) => {
       const pid = resolveProjectId(ledger, project);
       const task = ledger.getTask(pid, taskId);
       if (!task) throw new Error(`任务不存在: ${taskId}`);
 
-      const verify = await ledger.runVerification(pid, taskId, overrideCommand);
+      const verify = await ledger.runVerification(pid, taskId, { overrideCommand, approveOnce, approveAlways });
+      if (verify.blocked) {
+        ledger.postMessage(pid, {
+          taskId,
+          fromAgent: "VerifyGuard (安全守卫)",
+          toAgent: "Human",
+          kind: "challenge",
+          content: `任务 ${taskId} 的验收命令已被安全守卫拦截：${verify.riskReason ?? "高危命令"}\n命令：\`${verify.command}\``,
+        });
+        const dashboard = await buildDashboardPayload(pid, false);
+        return {
+          content: [{ type: "text", text: `任务 ${taskId} 验收命令被安全守卫拦截：${verify.riskReason}` }],
+          structuredContent: { action: "blocked_by_guard", verify, dashboard } as unknown as Record<string, unknown>,
+        };
+      }
+
+      if (verify.requiresApproval) {
+        ledger.postMessage(pid, {
+          taskId,
+          fromAgent: "VerifyGuard (安全守卫)",
+          toAgent: "Human",
+          kind: "challenge",
+          content: `任务 ${taskId} 的验收命令需人工确认后执行（${verify.riskReason ?? "自定义命令"}）：\`${verify.command}\`\n请在工作台点击「仅本次放行」或「加入项目白名单」。`,
+        });
+        const dashboard = await buildDashboardPayload(pid, false);
+        return {
+          content: [{ type: "text", text: `任务 ${taskId} 验收命令等待人工审批：${verify.command}` }],
+          structuredContent: { action: "awaiting_verify_approval", verify, dashboard } as unknown as Record<string, unknown>,
+        };
+      }
+
       if (verify.passed) {
         ledger.updateTask(pid, taskId, { status: task.reviewer === "none" ? "done" : "in_review" });
         ledger.postMessage(pid, {
@@ -1755,20 +1873,21 @@ export function createDuoTeamServer(options: {
         "Bridge Antigravity's native /swarm (Multi-Gemini workers) with Duo-Team (Multi-GPT Codex subagents): register/update Swarm members, claim or release atomic cross-model file write locks, inspect hybrid Gemini+GPT status, and optionally mirror the hybrid roster into Antigravity Swarm's plan.json.",
       inputSchema: {
         project: z.string().optional(),
-        action: z.enum(["register", "update_member", "status", "sync_overview", "claim_files", "release_files"]),
+        action: z.enum(["register", "update_member", "status", "sync_overview", "claim_files", "renew_locks", "release_files"]),
         sessionId: z.string().optional(),
         title: z.string().optional(),
         goal: z.string().optional(),
         coordinatorName: z.string().optional(),
-        planPath: z.string().nullable().optional().describe("Optional path to Swarm coordinator's .system_generated/swarm/plan.json"),
-        memberName: z.string().optional().describe("Required for update_member, claim_files, and release_files."),
+        planPath: z.string().nullable().optional().describe("Optional strictly-contained path to Swarm coordinator's .system_generated/swarm/plan.json"),
+        memberName: z.string().optional().describe("Required for update_member, claim_files, renew_locks, and release_files."),
         engine: z.enum(["gemini", "codex"]).optional(),
         role: z.string().optional(),
         model: z.string().optional(),
         workspaceMode: z.enum(["inherit", "share", "branch"]).optional(),
         status: z.enum(["working", "waiting", "done", "blocked", "stopped"]).optional(),
         focus: z.string().optional(),
-        paths: z.array(z.string()).optional().describe("Workspace file paths to claim/release or assign to member."),
+        paths: z.array(z.string()).optional().describe("Workspace file paths to claim/renew/release or assign to member."),
+        leaseMinutes: z.number().positive().max(1440).optional().describe("File lock lease TTL in minutes (default 15). Expired locks auto-reclaim."),
         note: z.string().optional(),
         members: z
           .array(
@@ -1795,11 +1914,23 @@ export function createDuoTeamServer(options: {
         if (!args.memberName || !args.paths?.length) {
           throw new Error("claim_files 需要提供 memberName 和 paths");
         }
-        const res = ledger.claimFileLocks(pid, args.memberName, args.engine ?? "gemini", args.paths, args.note ?? "");
+        const leaseMs = args.leaseMinutes ? Math.round(args.leaseMinutes * 60 * 1000) : 15 * 60 * 1000;
+        const res = ledger.claimFileLocks(pid, args.memberName, args.engine ?? "gemini", args.paths, args.note ?? "", leaseMs);
         const swarm = ledger.getSwarmState(pid);
         return {
           content: [{ type: "text", text: summarizeText({ ...res, swarm }) }],
           structuredContent: { ...res, swarm } as unknown as Record<string, unknown>,
+        };
+      }
+
+      if (args.action === "renew_locks") {
+        if (!args.memberName) throw new Error("renew_locks 需要提供 memberName");
+        const leaseMs = args.leaseMinutes ? Math.round(args.leaseMinutes * 60 * 1000) : 15 * 60 * 1000;
+        const renewed = ledger.renewFileLocks(pid, args.memberName, args.paths, leaseMs);
+        const swarm = ledger.getSwarmState(pid);
+        return {
+          content: [{ type: "text", text: summarizeText({ renewed, swarm }) }],
+          structuredContent: { renewed, swarm } as unknown as Record<string, unknown>,
         };
       }
 
@@ -1906,6 +2037,9 @@ export function createDuoTeamServer(options: {
         sandbox: z.enum(["read-only", "workspace-write"]).optional(),
         async: z.boolean().optional(),
         mentionTarget: z.string().optional().describe("Swarm board @mention prefix for to_swarm digest (default '@coordinator')."),
+        waitForEvent: z.boolean().optional().describe("For to_swarm: reactively block until the next GPT terminal/approval event arrives (event-driven, zero polling)."),
+        waitMs: z.number().int().min(200).max(120000).optional().describe("Timeout in ms when waitForEvent is true (default 20000)."),
+        onlyUnread: z.boolean().optional().describe("For to_swarm: prioritize unread auto-enqueued GPT events and mark them consumed."),
       },
       _meta: { ui: { visibility: ["model", "app"] } },
     },
@@ -1918,7 +2052,7 @@ export function createDuoTeamServer(options: {
         const sender = args.fromMember?.trim() || "@swarm-coordinator";
         const locks = ledger.getSwarmState(pid).fileLocks;
         const lockGuardText = locks.length
-          ? `\n\n【跨模型文件写锁提示（严禁修改他人锁定文件）】\n${locks.map((l) => `- ${l.relPath}（当前归属：${l.ownerName}）`).join("\n")}`
+          ? `\n\n【跨模型文件写锁提示（严禁修改他人锁定文件）】\n${locks.map((l) => `- ${l.relPath}（当前归属：${l.ownerName}，租约至 ${l.expiresAt.slice(11, 19)}）`).join("\n")}`
           : "";
         const fullText = `【来自 Antigravity Swarm 成员 ${sender} 的跨模型协同指令】\n${args.prompt.trim()}${lockGuardText}`;
 
@@ -1962,6 +2096,7 @@ export function createDuoTeamServer(options: {
           toTarget: `${snap.role} (${snap.threadId.slice(0, 8)})`,
           summary: args.prompt.trim().slice(0, 260),
           threadId: snap.threadId,
+          markRead: true,
         });
         ledger.postMessage(pid, {
           fromAgent: `Gemini Swarm (${sender})`,
@@ -1975,11 +2110,37 @@ export function createDuoTeamServer(options: {
         };
       }
 
-      // to_swarm: gather project's GPT thread statuses, deliverables & inspected images into a Swarm board digest
+      // to_swarm: event-driven wakeup + unread GPT -> Swarm queue consumption
+      let wokeByEvent = false;
+      let unreadRelays = ledger.listUnreadSwarmRelays(pid, "gpt_to_swarm");
+      if (args.waitForEvent && unreadRelays.length === 0) {
+        const knownSeq = projectEventSeq.get(pid) ?? 0;
+        const waitRes = await bridge.waitForProjectEvent(
+          pid,
+          knownSeq,
+          () => projectEventSeq.get(pid) ?? 0,
+          args.waitMs ?? 20_000
+        );
+        wokeByEvent = waitRes.wokeByEvent;
+        unreadRelays = ledger.listUnreadSwarmRelays(pid, "gpt_to_swarm");
+      } else if (unreadRelays.length > 0) {
+        wokeByEvent = true;
+      }
+
       const projThreads = bridge
         .listThreads()
         .filter((t) => (t.projectId ?? threadProjectMap.get(t.threadId) ?? ledger.findProjectByPath(t.cwd)?.id ?? null) === pid);
-      const events = projThreads.map((t) => ({
+      const threadMap = new Map(projThreads.map((t) => [t.threadId, t]));
+
+      const unreadThreadIds = new Set(unreadRelays.map((r) => r.threadId).filter((x): x is string => Boolean(x)));
+      const selectedThreads =
+        args.onlyUnread && unreadThreadIds.size > 0
+          ? projThreads.filter((t) => unreadThreadIds.has(t.threadId))
+          : args.onlyUnread && unreadRelays.length === 0
+            ? []
+            : projThreads;
+
+      const events = selectedThreads.map((t) => ({
         role: t.role,
         threadId: t.threadId,
         status: t.status,
@@ -1990,24 +2151,48 @@ export function createDuoTeamServer(options: {
           ...t.inspectedImages,
         ],
       }));
+
+      // Include any unread relay whose thread is no longer in live memory
+      for (const r of unreadRelays) {
+        if (r.threadId && threadMap.has(r.threadId)) continue;
+        events.push({
+          role: r.fromMember,
+          threadId: r.threadId ?? r.id,
+          status: "completed",
+          summary: r.summary,
+          artifacts: r.artifacts,
+          inspectedImages: [],
+        });
+      }
+
       const mention = args.mentionTarget?.trim() || `@${ledger.getSwarmState(pid).coordinatorName || "coordinator"}`;
       const digest = formatSwarmBoardDigest({
         projectName: proj.name,
         mentionTarget: mention,
         events,
       });
-      if (events.length > 0) {
+
+      const unreadConsumedCount = unreadRelays.length > 0 ? ledger.markSwarmRelaysRead(pid, unreadRelays.map((r) => r.id)) : 0;
+      if (events.length > 0 && unreadConsumedCount === 0) {
         ledger.recordSwarmRelay(pid, {
           direction: "gpt_to_swarm",
           fromMember: "Codex Squad",
           toTarget: mention,
           summary: `汇总 ${events.length} 个 GPT 线程动态与 ${events.reduce((s, e) => s + e.artifacts.length, 0)} 项产出至 Swarm 留言板`,
           artifacts: events.flatMap((e) => e.artifacts).slice(0, 12),
+          markRead: true,
         });
       }
       return {
         content: [{ type: "text", text: digest }],
-        structuredContent: { digest, eventCount: events.length, events } as unknown as Record<string, unknown>,
+        structuredContent: {
+          digest,
+          wokeByEvent,
+          eventSeq: projectEventSeq.get(pid) ?? 0,
+          unreadConsumedCount,
+          eventCount: events.length,
+          events,
+        } as unknown as Record<string, unknown>,
       };
     }
   );
@@ -2073,6 +2258,255 @@ export function createDuoTeamServer(options: {
       return {
         content: [{ type: "text", text: "ok" }],
         structuredContent: preview as unknown as Record<string, unknown>,
+      };
+    }
+  );
+
+  // 7. v0.6.0 Research Experiment & Citation Provenance Ledger + Git Worktree Safe Merge + Verify Approval
+  server.registerTool(
+    "team_research_log",
+    {
+      title: "AI Research Experiment, Regression & Citation Provenance Ledger",
+      description:
+        "Maintain a structured per-project empirical research ledger: record econometric/ML experiments (hypothesis, method, dataset, N, script, command, metrics JSON, verdict, linked artifacts), verify literature citation provenance (DOI/URL/evidenceNote), generate side-by-side Markdown comparison tables, and export reproducible audit reports.",
+      inputSchema: {
+        project: z.string().optional(),
+        action: z.enum(["add", "list", "compare", "verify_citation", "export_md"]),
+        experimentId: z.string().optional().describe("Optional explicit ID (e.g. EXP-DID-01) for add/upsert, or target ID for verify_citation."),
+        experimentIds: z.array(z.string()).optional().describe("Subset of experiment IDs for compare."),
+        title: z.string().optional(),
+        hypothesis: z.string().optional(),
+        method: z.string().optional(),
+        dataset: z.string().optional(),
+        sampleSize: z.string().optional(),
+        scriptPath: z.string().optional(),
+        command: z.string().optional(),
+        metrics: z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null()])).optional(),
+        verdict: z.enum(["supported", "rejected", "inconclusive", "baseline", "robustness"]).optional(),
+        artifacts: z.array(z.string()).optional(),
+        notes: z.string().optional(),
+        recordedBy: z.string().optional(),
+        citations: z
+          .array(
+            z.object({
+              key: z.string().min(1),
+              citation: z.string().min(1),
+              doi: z.string().optional(),
+              url: z.string().optional(),
+              verified: z.enum(["unverified", "verified", "suspicious"]).optional(),
+              evidenceNote: z.string().optional(),
+            })
+          )
+          .optional(),
+        citationKey: z.string().optional().describe("Citation key for verify_citation."),
+        citationText: z.string().optional().describe("Optional full citation text for verify_citation."),
+        citationStatus: z.enum(["unverified", "verified", "suspicious"]).optional().describe("Verification status for verify_citation."),
+        doi: z.string().optional(),
+        url: z.string().optional(),
+        evidenceNote: z.string().optional(),
+        relOutPath: z.string().optional().describe("Optional workspace-relative output path for export_md."),
+      },
+      _meta: { ui: { visibility: ["model", "app"] } },
+    },
+    async (args) => {
+      const pid = resolveProjectId(ledger, args.project);
+
+      if (args.action === "list") {
+        const experiments = ledger.listExperiments(pid, { verdict: args.verdict });
+        return {
+          content: [{ type: "text", text: summarizeText({ count: experiments.length, experiments }) }],
+          structuredContent: { count: experiments.length, experiments } as unknown as Record<string, unknown>,
+        };
+      }
+
+      if (args.action === "compare") {
+        const cmp = ledger.compareExperimentsMarkdown(pid, args.experimentIds);
+        return {
+          content: [{ type: "text", text: cmp.markdown }],
+          structuredContent: cmp as unknown as Record<string, unknown>,
+        };
+      }
+
+      if (args.action === "export_md") {
+        const exported = ledger.exportExperimentsMarkdown(pid, args.relOutPath);
+        return {
+          content: [{ type: "text", text: `已导出科研实验与文献核验台账至 ${exported.path}（共 ${exported.count} 条记录）。\n\n${exported.markdown.slice(0, 1200)}` }],
+          structuredContent: exported as unknown as Record<string, unknown>,
+        };
+      }
+
+      if (args.action === "verify_citation") {
+        if (!args.experimentId || !args.citationKey || !args.citationStatus) {
+          throw new Error("verify_citation 需要提供 experimentId、citationKey 和 citationStatus");
+        }
+        const exp = ledger.verifyExperimentCitation(pid, args.experimentId, args.citationKey, {
+          verified: args.citationStatus as CitationStatus,
+          doi: args.doi,
+          url: args.url,
+          evidenceNote: args.evidenceNote,
+          citation: args.citationText,
+        });
+        const dashboard = await buildDashboardPayload(pid, false);
+        return {
+          content: [{ type: "text", text: summarizeText(exp) }],
+          structuredContent: { experiment: exp, dashboard } as unknown as Record<string, unknown>,
+        };
+      }
+
+      if (!args.title?.trim()) throw new Error("add 实验记录需要填写 title");
+      const exp = ledger.addExperiment(pid, {
+        id: args.experimentId,
+        title: args.title,
+        hypothesis: args.hypothesis,
+        method: args.method,
+        dataset: args.dataset,
+        sampleSize: args.sampleSize,
+        scriptPath: args.scriptPath,
+        command: args.command,
+        metrics: args.metrics,
+        verdict: args.verdict as ExperimentVerdict | undefined,
+        citations: args.citations?.map((c) => ({
+          ...c,
+          verified: c.verified as CitationStatus | undefined,
+        })),
+        artifacts: args.artifacts,
+        notes: args.notes,
+        recordedBy: args.recordedBy,
+      });
+      const dashboard = await buildDashboardPayload(pid, false);
+      return {
+        content: [{ type: "text", text: summarizeText(exp) }],
+        structuredContent: { experiment: exp, dashboard } as unknown as Record<string, unknown>,
+      };
+    }
+  );
+
+  server.registerTool(
+    "team_worktree_manage",
+    {
+      title: "Inspect, Diff, Safely Merge & Clean Up Git Worktrees",
+      description:
+        "Manage isolated Git worktrees created for parallel agent coding: list branches with commits-ahead & verification status, preview bounded unified diffs, safely merge into the main branch (--no-ff or --squash) with automatic git merge --abort on conflicts, and clean up finished worktrees & branches.",
+      inputSchema: {
+        project: z.string().optional(),
+        action: z.enum(["list", "diff", "merge", "cleanup"]),
+        taskId: z.string().optional().describe("Task ID linked to the worktree."),
+        branch: z.string().optional().describe("Branch name (e.g. duo-team/t-1)."),
+        worktreePath: z.string().optional(),
+        strategy: z.enum(["no-ff", "squash"]).optional().describe("Merge strategy (default no-ff)."),
+        message: z.string().optional().describe("Custom merge commit message."),
+        deleteBranch: z.boolean().optional().describe("For cleanup: also delete the duo-team/* branch (default true)."),
+        force: z.boolean().optional().describe("For cleanup: force removal even with untracked/dirty files."),
+      },
+      _meta: { ui: { visibility: ["model", "app"] } },
+    },
+    async (args) => {
+      const pid = resolveProjectId(ledger, args.project);
+      const proj = ledger.getProject(pid)!;
+      const tasks = ledger.listTasks(pid);
+
+      if (args.action === "list") {
+        const status = listWorktreesStatus(proj.rootPath, tasks);
+        return {
+          content: [{ type: "text", text: summarizeText(status) }],
+          structuredContent: status as unknown as Record<string, unknown>,
+        };
+      }
+
+      if (args.action === "diff") {
+        const diff = getWorktreeDiff(proj.rootPath, tasks, {
+          taskId: args.taskId,
+          branch: args.branch,
+          worktreePath: args.worktreePath,
+        });
+        return {
+          content: [{ type: "text", text: `${diff.diffStat}\n\n${diff.diff}` }],
+          structuredContent: diff as unknown as Record<string, unknown>,
+        };
+      }
+
+      if (args.action === "merge") {
+        const mergeRes = mergeWorktree(proj.rootPath, tasks, {
+          taskId: args.taskId,
+          branch: args.branch,
+          worktreePath: args.worktreePath,
+          strategy: args.strategy,
+          message: args.message,
+        });
+        ledger.postMessage(pid, {
+          taskId: args.taskId ?? null,
+          fromAgent: "WorktreeMerger (分支合并)",
+          toAgent: "Team",
+          kind: mergeRes.merged ? "verdict" : "challenge",
+          content: mergeRes.message,
+        });
+        const dashboard = await buildDashboardPayload(pid, false);
+        return {
+          content: [{ type: "text", text: mergeRes.message }],
+          structuredContent: { ...mergeRes, dashboard } as unknown as Record<string, unknown>,
+        };
+      }
+
+      const cleanRes = cleanupWorktree(proj.rootPath, tasks, {
+        taskId: args.taskId,
+        branch: args.branch,
+        worktreePath: args.worktreePath,
+        deleteBranch: args.deleteBranch,
+        force: args.force,
+      });
+      if (cleanRes.cleaned && args.taskId && ledger.getTask(pid, args.taskId)) {
+        ledger.updateTask(pid, args.taskId, { worktreePath: null });
+      }
+      const dashboard = await buildDashboardPayload(pid, false);
+      return {
+        content: [{ type: "text", text: cleanRes.message }],
+        structuredContent: { ...cleanRes, dashboard } as unknown as Record<string, unknown>,
+      };
+    }
+  );
+
+  server.registerTool(
+    "ui_approve_verify",
+    {
+      title: "Approve Pending Verification Command & Run",
+      description:
+        "App-only quick action to approve a pending requires_approval verification command (once or project-wide whitelist), execute it inside Duo-Team's sandbox, and update the task board.",
+      inputSchema: {
+        projectId: z.string().min(1),
+        taskId: z.string().min(1),
+        scope: z.enum(["once", "always"]),
+      },
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async ({ projectId, taskId, scope }) => {
+      const task = ledger.getTask(projectId, taskId);
+      if (!task) throw new Error(`任务不存在: ${taskId}`);
+      const verify = await ledger.runVerification(projectId, taskId, {
+        approveOnce: scope === "once",
+        approveAlways: scope === "always",
+      });
+      if (verify.passed) {
+        ledger.updateTask(projectId, taskId, { status: task.reviewer === "none" ? "done" : "in_review" });
+        ledger.postMessage(projectId, {
+          taskId,
+          fromAgent: "Human (安全放行)",
+          toAgent: "Team",
+          kind: "review",
+          content: `人工已${scope === "always" ? "加入白名单并" : "单次"}放行验收命令，任务 ${taskId} 沙箱验收通过！`,
+        });
+      } else {
+        ledger.postMessage(projectId, {
+          taskId,
+          fromAgent: "Human (安全放行)",
+          toAgent: "Team",
+          kind: "challenge",
+          content: `人工放行后运行验收命令未通过（exit=${verify.exitCode}）：${verify.stderr.slice(-400)}`,
+        });
+      }
+      const dashboard = await buildDashboardPayload(projectId, false);
+      return {
+        content: [{ type: "text", text: verify.passed ? "ok" : "failed" }],
+        structuredContent: { verify, dashboard } as unknown as Record<string, unknown>,
       };
     }
   );

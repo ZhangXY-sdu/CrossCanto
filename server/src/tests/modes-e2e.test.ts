@@ -118,6 +118,11 @@ test("Mode 1 (plan_execute + Role Swap): Plan challenge -> Auto-dispatch -> Self
     const chOut = (challenge.structuredContent as { latestOutput: string }).latestOutput;
     assert.match(chOut, /计划评审/);
 
+    fs.writeFileSync(
+      path.join(projDir, "verify_p1.mjs"),
+      `import fs from "node:fs"; const d = JSON.parse(fs.readFileSync("verified_result.json","utf8")); if (!d.ok) process.exit(1);\n`,
+      "utf8"
+    );
     await client.callTool({
       name: "team_task_upsert",
       arguments: {
@@ -127,7 +132,7 @@ test("Mode 1 (plan_execute + Role Swap): Plan challenge -> Auto-dispatch -> Self
         owner: "codex",
         reviewer: "gemini",
         artifacts: ["verified_result.json"],
-        verifyCommand: `node -e "const d=JSON.parse(require('fs').readFileSync('verified_result.json','utf8')); if(!d.ok) process.exit(1)"`,
+        verifyCommand: "node verify_p1.mjs",
       },
     });
 

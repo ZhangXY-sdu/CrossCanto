@@ -103,7 +103,67 @@ interface VerificationResult {
   exitCode: number | null;
   stdout: string;
   stderr: string;
+  requiresApproval?: boolean;
+  blocked?: boolean;
+  riskLevel?: "safe_direct" | "requires_approval" | "blocked";
+  riskReason?: string;
+  sandboxed?: boolean;
   artifacts: Array<{ path: string; exists: boolean; sizeBytes: number; sha256: string | null }>;
+}
+
+interface CitationRecord {
+  key: string;
+  citation: string;
+  doi?: string;
+  url?: string;
+  verified: "unverified" | "verified" | "suspicious";
+  evidenceNote?: string;
+  checkedAt?: string;
+}
+
+interface ExperimentRecord {
+  id: string;
+  title: string;
+  hypothesis: string;
+  method: string;
+  dataset: string;
+  sampleSize: string;
+  scriptPath: string;
+  command: string;
+  metrics: Record<string, string | number | boolean | null>;
+  verdict: "supported" | "rejected" | "inconclusive" | "baseline" | "robustness";
+  citations: CitationRecord[];
+  artifacts: string[];
+  notes: string;
+  recordedBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface WorktreeStatusItem {
+  path: string;
+  branch: string;
+  head: string;
+  isMain: boolean;
+  isDuoTeam: boolean;
+  taskId: string | null;
+  taskTitle: string | null;
+  taskStatus: string | null;
+  verifyPassed: boolean | null;
+  commitsAhead: number;
+  dirtyFiles: number;
+  baseBranch: string;
+}
+
+interface WorktreeDiffResult {
+  worktreePath: string;
+  branch: string;
+  baseBranch: string;
+  commitsAhead: number;
+  dirtyFiles: number;
+  diffStat: string;
+  diff: string;
+  truncated: boolean;
 }
 
 interface TaskRecord {
@@ -359,6 +419,14 @@ interface DashboardState {
   memoryItems?: MemoryItemRecord[];
   pinnedFiles?: PinnedFileRecord[];
   workflowPresets?: WorkflowPresetRecord[];
+  experiments?: ExperimentRecord[];
+  worktrees?: {
+    isGit: boolean;
+    baseBranch: string;
+    mainDirtyFiles: number;
+    worktrees: WorktreeStatusItem[];
+  };
+  unreadSwarmEventCount?: number;
   swarm?: SwarmSessionState;
   schedule?: ScheduleAnalysis;
   codex: {
@@ -789,6 +857,20 @@ export function AppView() {
   const [newMemTags, setNewMemTags] = useState("");
   const [newMemPinned, setNewMemPinned] = useState(true);
 
+  // v0.6.0 Git Worktree Diff/Merge & AI Research Experiment Ledger states
+  const [wtDiffs, setWtDiffs] = useState<Record<string, WorktreeDiffResult | null>>({});
+  const [wtBusyBranch, setWtBusyBranch] = useState<string | null>(null);
+  const [showAddExp, setShowAddExp] = useState(false);
+  const [expTitle, setExpTitle] = useState("");
+  const [expMethod, setExpMethod] = useState("");
+  const [expDataset, setExpDataset] = useState("");
+  const [expSampleSize, setExpSampleSize] = useState("");
+  const [expMetricsText, setExpMetricsText] = useState("");
+  const [expVerdict, setExpVerdict] = useState<ExperimentRecord["verdict"]>("baseline");
+  const [expHypothesis, setExpHypothesis] = useState("");
+  const [expCitationText, setExpCitationText] = useState("");
+  const [expNotes, setExpNotes] = useState("");
+
   // Pixel-exact measurement for spring-gliding tab indicator (ResizeObserver + font ready)
   useLayoutEffect(() => {
     const updateGlider = () => {
@@ -809,7 +891,7 @@ export function AppView() {
   }, [tab, state?.tasks.length, state?.messages.length, state?.codex.activeThreads.length, state?.memoryItems?.length]);
 
   useEffect(() => {
-    const app = new App({ name: "Duo-Team Workbench", version: "0.5.0" }, {});
+    const app = new App({ name: "Duo-Team Workbench", version: "0.6.0" }, {});
     appRef.current = app;
 
     app.ontoolresult = (result) => {
@@ -1313,6 +1395,219 @@ export function AppView() {
       setNotice(decision === "accept" ? `任务 ${taskId} 已通过验收` : `任务 ${taskId} 已标记为 ${decision}`);
     } catch (err) {
       setNotice(`操作失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function approveVerifyCommand(taskId: string, scope: "once" | "always") {
+    const app = appRef.current;
+    if (!app || !activeProject) return;
+    reqSeqRef.current += 1;
+    setLoading(true);
+    try {
+      const res = await app.callServerTool({
+        name: "ui_approve_verify",
+        arguments: { projectId: activeProject.id, taskId, scope },
+      });
+      const sc = res.structuredContent as { verify?: VerificationResult; dashboard?: DashboardState } | undefined;
+      if (sc?.dashboard) setState(sc.dashboard);
+      setNotice(
+        sc?.verify?.passed
+          ? `已${scope === "always" ? "加入白名单并" : "单次"}放行，任务 ${taskId} 沙箱验收通过！`
+          : `已放行执行，但任务 ${taskId} 验收未通过（exit=${sc?.verify?.exitCode ?? "?"}）`
+      );
+    } catch (err) {
+      setNotice(`放行验收失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function inspectWorktreeDiff(wt: WorktreeStatusItem) {
+    const app = appRef.current;
+    if (!app || !activeProject) return;
+    if (wtDiffs[wt.branch]) {
+      setWtDiffs((p) => ({ ...p, [wt.branch]: null }));
+      return;
+    }
+    setWtBusyBranch(wt.branch);
+    try {
+      const res = await app.callServerTool({
+        name: "team_worktree_manage",
+        arguments: {
+          project: activeProject.id,
+          action: "diff",
+          taskId: wt.taskId ?? undefined,
+          branch: wt.branch,
+        },
+      });
+      const sc = res.structuredContent as WorktreeDiffResult | undefined;
+      if (sc) setWtDiffs((p) => ({ ...p, [wt.branch]: sc }));
+    } catch (err) {
+      setNotice(`获取 Worktree Diff 失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setWtBusyBranch(null);
+    }
+  }
+
+  async function mergeWorktreeFromUi(wt: WorktreeStatusItem, strategy: "no-ff" | "squash" = "no-ff") {
+    const app = appRef.current;
+    if (!app || !activeProject) return;
+    reqSeqRef.current += 1;
+    setWtBusyBranch(wt.branch);
+    try {
+      const res = await app.callServerTool({
+        name: "team_worktree_manage",
+        arguments: {
+          project: activeProject.id,
+          action: "merge",
+          taskId: wt.taskId ?? undefined,
+          branch: wt.branch,
+          strategy,
+        },
+      });
+      const sc = res.structuredContent as { merged?: boolean; message?: string; dashboard?: DashboardState } | undefined;
+      if (sc?.dashboard) setState(sc.dashboard);
+      setNotice(sc?.message ?? (sc?.merged ? `已安全合入 ${wt.branch}` : `合并未完成`));
+    } catch (err) {
+      setNotice(`合并分支失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setWtBusyBranch(null);
+    }
+  }
+
+  async function cleanupWorktreeFromUi(wt: WorktreeStatusItem, force = false) {
+    const app = appRef.current;
+    if (!app || !activeProject) return;
+    reqSeqRef.current += 1;
+    setWtBusyBranch(wt.branch);
+    try {
+      const res = await app.callServerTool({
+        name: "team_worktree_manage",
+        arguments: {
+          project: activeProject.id,
+          action: "cleanup",
+          taskId: wt.taskId ?? undefined,
+          branch: wt.branch,
+          deleteBranch: true,
+          force,
+        },
+      });
+      const sc = res.structuredContent as { cleaned?: boolean; message?: string; dashboard?: DashboardState } | undefined;
+      if (sc?.dashboard) setState(sc.dashboard);
+      if (sc?.cleaned) setWtDiffs((p) => ({ ...p, [wt.branch]: null }));
+      setNotice(sc?.message ?? "已清理 Worktree");
+    } catch (err) {
+      setNotice(`清理分支失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setWtBusyBranch(null);
+    }
+  }
+
+  async function addExperimentFromUi() {
+    const app = appRef.current;
+    if (!app || !activeProject || !expTitle.trim()) return;
+    reqSeqRef.current += 1;
+    setLoading(true);
+    try {
+      // Parse "coef=0.142***, p=0.002, R2=0.41" into metrics object
+      const metrics: Record<string, string | number> = {};
+      for (const pair of expMetricsText.split(/[,，;\n]+/)) {
+        const idx = pair.indexOf("=");
+        if (idx <= 0) continue;
+        const k = pair.slice(0, idx).trim();
+        const rawV = pair.slice(idx + 1).trim();
+        if (!k || !rawV) continue;
+        const num = Number(rawV);
+        metrics[k] = Number.isFinite(num) && rawV !== "" ? num : rawV;
+      }
+      const citations = expCitationText
+        .split("\n")
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .map((line, i) => ({
+          key: `REF-${i + 1}`,
+          citation: line,
+          verified: "unverified" as const,
+        }));
+
+      const res = await app.callServerTool({
+        name: "team_research_log",
+        arguments: {
+          project: activeProject.id,
+          action: "add",
+          title: expTitle.trim(),
+          hypothesis: expHypothesis.trim(),
+          method: expMethod.trim(),
+          dataset: expDataset.trim(),
+          sampleSize: expSampleSize.trim(),
+          metrics,
+          verdict: expVerdict,
+          citations,
+          notes: expNotes.trim(),
+          recordedBy: "Human",
+        },
+      });
+      const sc = res.structuredContent as { dashboard?: DashboardState } | undefined;
+      if (sc?.dashboard) setState(sc.dashboard);
+      setExpTitle("");
+      setExpMethod("");
+      setExpDataset("");
+      setExpSampleSize("");
+      setExpMetricsText("");
+      setExpHypothesis("");
+      setExpCitationText("");
+      setExpNotes("");
+      setShowAddExp(false);
+      setNotice("科研实验/回归记录已存入台账");
+    } catch (err) {
+      setNotice(`保存实验失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function verifyCitationFromUi(experimentId: string, citationKey: string, citationStatus: "verified" | "suspicious" | "unverified") {
+    const app = appRef.current;
+    if (!app || !activeProject) return;
+    reqSeqRef.current += 1;
+    setLoading(true);
+    try {
+      const res = await app.callServerTool({
+        name: "team_research_log",
+        arguments: {
+          project: activeProject.id,
+          action: "verify_citation",
+          experimentId,
+          citationKey,
+          citationStatus,
+        },
+      });
+      const sc = res.structuredContent as { dashboard?: DashboardState } | undefined;
+      if (sc?.dashboard) setState(sc.dashboard);
+      setNotice(`文献 [${citationKey}] 已标记为 ${citationStatus === "verified" ? "已核验" : citationStatus === "suspicious" ? "存疑" : "待核验"}`);
+    } catch (err) {
+      setNotice(`核验更新失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function exportResearchLedgerFromUi() {
+    const app = appRef.current;
+    if (!app || !activeProject) return;
+    setLoading(true);
+    try {
+      const res = await app.callServerTool({
+        name: "team_research_log",
+        arguments: { project: activeProject.id, action: "export_md" },
+      });
+      const sc = res.structuredContent as { path?: string; count?: number } | undefined;
+      setNotice(`已导出 ${sc?.count ?? 0} 条实验对比与文献核验报告至 ${sc?.path ?? ".duo-team/artifacts/research-ledger.md"}`);
+      if (sc?.path) openArtifactPreview(sc.path);
+    } catch (err) {
+      setNotice(`导出实验台账失败: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setLoading(false);
     }
@@ -2969,6 +3264,77 @@ export function AppView() {
                   </div>
                 )}
 
+                {/* Git Worktree Safe Diff & Merge Wizard (auto-shown when parallel worktree branches exist) */}
+                {(() => {
+                  const subWts = (state?.worktrees?.worktrees ?? []).filter((w) => !w.isMain);
+                  if (subWts.length === 0) return null;
+                  return (
+                    <div className="card subtle" style={{ padding: "10px 12px", gap: 8 }}>
+                      <div className="row-between">
+                        <div className="row" style={{ gap: 8 }}>
+                          <span className="pill codex">🌿 Git Worktree 并行分支审查与合入 ({subWts.length})</span>
+                          <span className="muted" style={{ fontSize: 11.5 }}>
+                            主分支 <code>{state?.worktrees?.baseBranch || "main"}</code>
+                            {(state?.worktrees?.mainDirtyFiles ?? 0) > 0
+                              ? ` · ⚠️ 主工作区有 ${state!.worktrees!.mainDirtyFiles} 个未提交改动`
+                              : " · 主工作区干净"}
+                          </span>
+                        </div>
+                        <span className="muted" style={{ fontSize: 11 }}>合并冲突会自动回滚保护主分支</span>
+                      </div>
+                      <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                        {subWts.map((wt) => {
+                          const diff = wtDiffs[wt.branch];
+                          const busy = wtBusyBranch === wt.branch;
+                          return (
+                            <div key={wt.path} className="card" style={{ padding: "8px 10px", gap: 6 }}>
+                              <div className="row-between">
+                                <div className="row" style={{ gap: 6 }}>
+                                  <strong style={{ fontFamily: "var(--mono)", fontSize: 12 }}>{wt.branch}</strong>
+                                  {wt.taskId && <span className="pill gemini">{wt.taskId}</span>}
+                                  <span className="pill">{wt.commitsAhead} 个待合入提交</span>
+                                  {wt.dirtyFiles > 0 && <span className="pill rework">{wt.dirtyFiles} 个未提交文件</span>}
+                                  {wt.verifyPassed === true && <span className="pill done">✅ 验收通过</span>}
+                                  {wt.verifyPassed === false && <span className="pill rework">⚠️ 验收未过</span>}
+                                </div>
+                                <div className="row" style={{ gap: 5 }}>
+                                  <button className="btn sm" disabled={busy} onClick={() => inspectWorktreeDiff(wt)}>
+                                    {diff ? "收起 Diff" : "查看 Diff"}
+                                  </button>
+                                  <button
+                                    className="btn sm emerald"
+                                    disabled={busy || wt.dirtyFiles > 0}
+                                    onClick={() => mergeWorktreeFromUi(wt, "no-ff")}
+                                    title="以 --no-ff 安全合入主分支，若冲突自动回滚并列出冲突文件"
+                                  >
+                                    合入主分支
+                                  </button>
+                                  {wt.isDuoTeam && (
+                                    <button
+                                      className="btn sm ghost"
+                                      disabled={busy}
+                                      onClick={() => cleanupWorktreeFromUi(wt, wt.commitsAhead === 0)}
+                                      title="合入完成后清理临时 Worktree 目录和分支"
+                                    >
+                                      清理
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                              {diff && (
+                                <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                                  <pre className="code-block" style={{ maxHeight: 90, fontSize: 11 }}>{diff.diffStat}</pre>
+                                  <pre className="code-block" style={{ maxHeight: 220, fontSize: 11 }}>{diff.diff}</pre>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })()}
+
                 {state!.tasks.length === 0 ? (
                   <div className="empty-state">
                     <div className="section-title">从一个目标开始组建 AI 团队</div>
@@ -3046,14 +3412,64 @@ export function AppView() {
                           )}
 
                           {t.lastVerify && (
-                            <div className="row">
-                              <span className={`pill ${t.lastVerify.passed ? "done" : "rework"}`}>
-                                {t.lastVerify.passed ? "校验通过" : "校验未通过"}
-                              </span>
-                              {t.lastVerify.command && (
-                                <span className="muted" style={{ fontFamily: "var(--mono)" }}>
-                                  {t.lastVerify.command} (exit {t.lastVerify.exitCode})
+                            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                              <div className="row">
+                                <span
+                                  className={`pill ${
+                                    t.lastVerify.passed
+                                      ? "done"
+                                      : t.lastVerify.blocked
+                                        ? "rework"
+                                        : t.lastVerify.requiresApproval
+                                          ? "awaiting_human"
+                                          : "rework"
+                                  }`}
+                                >
+                                  {t.lastVerify.passed
+                                    ? "校验通过"
+                                    : t.lastVerify.blocked
+                                      ? "🛡️ 安全拦截"
+                                      : t.lastVerify.requiresApproval
+                                        ? "⚠️ 待审批验收命令"
+                                        : "校验未通过"}
                                 </span>
+                                {t.lastVerify.sandboxed && <span className="pill gemini">🛡️ 沙箱隔离执行</span>}
+                                {t.lastVerify.command && (
+                                  <span className="muted" style={{ fontFamily: "var(--mono)", fontSize: 11.5 }}>
+                                    {t.lastVerify.command}
+                                    {t.lastVerify.exitCode !== null ? ` (exit ${t.lastVerify.exitCode})` : ""}
+                                  </span>
+                                )}
+                              </div>
+                              {t.lastVerify.requiresApproval && (
+                                <div className="card subtle" style={{ padding: "8px 10px", borderColor: "var(--amber)", gap: 6 }}>
+                                  <div style={{ fontSize: 11.5, color: "var(--text)" }}>
+                                    <strong>VerifyGuard 风险提示：</strong>
+                                    {t.lastVerify.riskReason || "该验收命令包含自定义脚本或 Shell 管道，需人工放行。"}
+                                  </div>
+                                  <div className="row">
+                                    <button
+                                      className="btn sm emerald"
+                                      disabled={loading}
+                                      onClick={() => approveVerifyCommand(t.id, "once")}
+                                    >
+                                      仅本次放行并验收
+                                    </button>
+                                    <button
+                                      className="btn sm primary"
+                                      disabled={loading}
+                                      onClick={() => approveVerifyCommand(t.id, "always")}
+                                    >
+                                      加入项目白名单并验收
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+                              {t.lastVerify.blocked && (
+                                <div className="card subtle" style={{ padding: "7px 10px", borderColor: "var(--rose)", fontSize: 11.5 }}>
+                                  <strong>已阻止危险验收命令：</strong>
+                                  {t.lastVerify.riskReason || t.lastVerify.stderr}
+                                </div>
                               )}
                             </div>
                           )}
@@ -3121,6 +3537,11 @@ export function AppView() {
                     title="汇总当前 GPT 线程进展、产出文件与图片，一键同步给 Antigravity Swarm 留言板"
                   >
                     <IconSend /> 同步给 Gemini Swarm
+                    {(state?.unreadSwarmEventCount ?? 0) > 0 && (
+                      <span className="pill done" style={{ fontSize: 10, padding: "1px 5px" }}>
+                        {state!.unreadSwarmEventCount} 条未读
+                      </span>
+                    )}
                   </button>
                 )}
                 <button className="btn sm primary" onClick={() => setShowSquadDrawer((v) => !v)}>
@@ -4047,6 +4468,201 @@ export function AppView() {
                       </div>
                     </div>
                   </div>
+                </div>
+
+                {/* AI Research Experiment, Regression & Citation Provenance Ledger */}
+                <div className="card stagger" style={{ "--i": 2 } as React.CSSProperties}>
+                  <div className="row-between">
+                    <div>
+                      <div className="section-title">🔬 AI 科研实验、回归对比与参考文献核验台账 ({(state?.experiments ?? []).length})</div>
+                      <div className="muted">记录计量回归/实证实验的核心系数、样本量、可复现脚本与参考文献真实性核验状态，一键导出对比表。</div>
+                    </div>
+                    <div className="row">
+                      {(state?.experiments?.length ?? 0) > 0 && (
+                        <button className="btn sm" disabled={loading} onClick={exportResearchLedgerFromUi}>
+                          📄 导出对比台账 (.md)
+                        </button>
+                      )}
+                      <button className="btn sm primary" onClick={() => setShowAddExp((v) => !v)}>
+                        {showAddExp ? "收起" : "+ 记录实验/回归"}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className={`drawer ${showAddExp ? "open" : ""}`}>
+                    <div className="drawer-inner">
+                      <div className="card subtle" style={{ padding: 12, marginBottom: 4 }}>
+                        <div className="row">
+                          <input
+                            type="text"
+                            style={{ flex: 2, minWidth: 180 }}
+                            placeholder="实验/回归标题（如：基准双向固定效应 DID）"
+                            value={expTitle}
+                            onChange={(e) => setExpTitle(e.target.value)}
+                          />
+                          <input
+                            type="text"
+                            style={{ flex: 1, minWidth: 130 }}
+                            placeholder="方法（如：TWFE DID / XGBoost）"
+                            value={expMethod}
+                            onChange={(e) => setExpMethod(e.target.value)}
+                          />
+                          <select
+                            value={expVerdict}
+                            onChange={(e) => setExpVerdict(e.target.value as ExperimentRecord["verdict"])}
+                          >
+                            <option value="baseline">📌 基准回归</option>
+                            <option value="supported">✅ 支持假设</option>
+                            <option value="robustness">🛡️ 稳健性检验</option>
+                            <option value="inconclusive">⚠️ 待进一步检验</option>
+                            <option value="rejected">❌ 证伪/不显著</option>
+                          </select>
+                        </div>
+                        <div className="row">
+                          <input
+                            type="text"
+                            style={{ flex: 1 }}
+                            placeholder="数据集（如：A股年报 2015-2024）"
+                            value={expDataset}
+                            onChange={(e) => setExpDataset(e.target.value)}
+                          />
+                          <input
+                            type="text"
+                            style={{ flex: 1 }}
+                            placeholder="样本量（如：N=28,450）"
+                            value={expSampleSize}
+                            onChange={(e) => setExpSampleSize(e.target.value)}
+                          />
+                        </div>
+                        <input
+                          type="text"
+                          placeholder="关键指标（逗号分隔 key=value，如：coef=0.142***, p=0.002, R2=0.418）"
+                          value={expMetricsText}
+                          onChange={(e) => setExpMetricsText(e.target.value)}
+                        />
+                        <input
+                          type="text"
+                          placeholder="研究假设（可选）"
+                          value={expHypothesis}
+                          onChange={(e) => setExpHypothesis(e.target.value)}
+                        />
+                        <textarea
+                          rows={2}
+                          placeholder="参考文献（可选，每行一条，支持后续逐条核验 DOI 与真实性）"
+                          value={expCitationText}
+                          onChange={(e) => setExpCitationText(e.target.value)}
+                        />
+                        <div className="row-between">
+                          <input
+                            type="text"
+                            style={{ flex: 1 }}
+                            placeholder="备注 / 稳健性发现（可选）"
+                            value={expNotes}
+                            onChange={(e) => setExpNotes(e.target.value)}
+                          />
+                          <button
+                            className="btn sm primary"
+                            disabled={loading || !expTitle.trim()}
+                            onClick={addExperimentFromUi}
+                          >
+                            存入台账
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  {(state?.experiments?.length ?? 0) === 0 ? (
+                    <div className="empty-state" style={{ padding: "18px 12px" }}>
+                      <div className="muted">
+                        暂无科研实验记录。点「+ 记录实验/回归」，或在对话中让 Gemini / GPT 调用 <code>team_research_log</code> 自动登记回归系数与文献核验。
+                      </div>
+                    </div>
+                  ) : (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 8, maxHeight: 360, overflow: "auto" }}>
+                      {(state?.experiments ?? []).map((exp) => {
+                        const verdictMap: Record<ExperimentRecord["verdict"], { label: string; cls: string }> = {
+                          supported: { label: "✅ 支持假设", cls: "done" },
+                          rejected: { label: "❌ 证伪/拒绝", cls: "rework" },
+                          inconclusive: { label: "⚠️ 待定", cls: "awaiting_human" },
+                          baseline: { label: "📌 基准", cls: "gemini" },
+                          robustness: { label: "🛡️ 稳健性", cls: "codex" },
+                        };
+                        const vm = verdictMap[exp.verdict] ?? verdictMap.inconclusive;
+                        return (
+                          <div key={exp.id} className="card subtle" style={{ padding: "9px 11px", gap: 6 }}>
+                            <div className="row-between">
+                              <div className="row" style={{ gap: 6 }}>
+                                <span className="pill" style={{ fontFamily: "var(--mono)", fontSize: 10.5 }}>{exp.id}</span>
+                                <strong style={{ fontSize: 12.5 }}>{exp.title}</strong>
+                                {exp.method && <span className="pill gemini">{exp.method}</span>}
+                                <span className={`pill ${vm.cls}`}>{vm.label}</span>
+                              </div>
+                              <span className="muted" style={{ fontSize: 11 }}>
+                                {[exp.dataset, exp.sampleSize].filter(Boolean).join(" · ") || exp.recordedBy}
+                              </span>
+                            </div>
+                            {Object.keys(exp.metrics).length > 0 && (
+                              <div className="row" style={{ gap: 5 }}>
+                                {Object.entries(exp.metrics).map(([k, v]) => (
+                                  <span key={k} className="pill codex" style={{ fontFamily: "var(--mono)", fontSize: 11 }}>
+                                    {k}: {String(v)}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                            {exp.hypothesis && <div className="muted" style={{ fontSize: 11.5 }}>假设：{exp.hypothesis}</div>}
+                            {exp.notes && <div style={{ fontSize: 12, color: "var(--text-muted)" }}>{exp.notes}</div>}
+                            {exp.artifacts.length > 0 && (
+                              <div className="row" style={{ gap: 5 }}>
+                                {exp.artifacts.map((a) => (
+                                  <button key={a} className="btn sm" style={{ padding: "2px 7px", fontSize: 11 }} onClick={() => openArtifactPreview(a)}>
+                                    👁️ {a}
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                            {exp.citations.length > 0 && (
+                              <div style={{ display: "flex", flexDirection: "column", gap: 4, paddingTop: 4, borderTop: "1px dashed var(--border)" }}>
+                                <span className="muted" style={{ fontSize: 11, fontWeight: 600 }}>
+                                  参考文献真实性核验（{exp.citations.filter((c) => c.verified === "verified").length}/{exp.citations.length} 已核验）：
+                                </span>
+                                {exp.citations.map((c) => (
+                                  <div key={c.key} className="row-between" style={{ gap: 6, fontSize: 11.5 }}>
+                                    <span style={{ flex: 1 }}>
+                                      <span className={`pill ${c.verified === "verified" ? "done" : c.verified === "suspicious" ? "rework" : "todo"}`} style={{ fontSize: 10, marginRight: 5 }}>
+                                        {c.verified === "verified" ? "✅ 已核验" : c.verified === "suspicious" ? "🚨 存疑" : "⏳ 待核验"}
+                                      </span>
+                                      <strong>[{c.key}]</strong> {c.citation}
+                                      {c.doi ? <span className="muted"> ({c.doi})</span> : null}
+                                    </span>
+                                    <div className="row" style={{ gap: 3 }}>
+                                      <button
+                                        className="btn sm ghost"
+                                        style={{ padding: "1px 6px", fontSize: 10.5 }}
+                                        disabled={loading}
+                                        onClick={() => verifyCitationFromUi(exp.id, c.key, "verified")}
+                                      >
+                                        核验通过
+                                      </button>
+                                      <button
+                                        className="btn sm ghost"
+                                        style={{ padding: "1px 6px", fontSize: 10.5 }}
+                                        disabled={loading}
+                                        onClick={() => verifyCitationFromUi(exp.id, c.key, "suspicious")}
+                                      >
+                                        标存疑
+                                      </button>
+                                    </div>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               </>
             )}

@@ -22,4 +22,4 @@ Use this playbook alongside `duo-orchestrate` for software repositories, web app
   - Diff cleanliness and test coverage
 - Post structured findings (`severity`, `file:line`, `required_changes`) via `team_message_post(kind="review")`.
 - If `required_changes` is non-empty, send them back via `codex_message` (or fix on Gemini side) and re-verify until clean.
-- Present a concise diff & test summary to the user before merging worktree branches back to `main`.
+- Use **`team_worktree_manage`** (`list` → `diff` → `merge` → `cleanup`) to inspect unified diffs, safely merge verified worktree branches into `main` (conflicts auto-abort without dirtying `main`), and prune completed worktrees.

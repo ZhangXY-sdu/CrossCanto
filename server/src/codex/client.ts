@@ -240,6 +240,7 @@ export class CodexAppServerBridge {
   private threads = new Map<string, InternalThread>();
   private approvals = new Map<string, PendingApproval>();
   private waiters = new Set<() => void>();
+  private threadListeners = new Set<(snapshot: ThreadSnapshot) => void>();
   private stderrTail: string[] = [];
   private latestRateLimits: unknown = null;
   private serverUserAgent: string | null = null;
@@ -341,7 +342,7 @@ export class CodexAppServerBridge {
 
     try {
       const initRes = await this.requestRaw<{ userAgent?: string }>("initialize", {
-        clientInfo: { name: "duo-team", version: "0.5.0" },
+        clientInfo: { name: "duo-team", version: "0.6.0" },
         capabilities: null,
       });
       if (gen !== this.connGen || this.proc !== child) return;
@@ -1076,15 +1077,32 @@ export class CodexAppServerBridge {
     };
   }
 
+  public addThreadListener(fn: (snapshot: ThreadSnapshot) => void): () => void {
+    this.threadListeners.add(fn);
+    return () => {
+      this.threadListeners.delete(fn);
+    };
+  }
+
   private emitThreadUpdate(t: InternalThread): void {
+    const snap = this.toSnapshot(t);
     if (this.onThreadUpdate) {
       try {
-        this.onThreadUpdate(this.toSnapshot(t));
+        this.onThreadUpdate(snap);
       } catch (err) {
         this.stderrTail.push(`[onThreadUpdate] ${err instanceof Error ? err.message : String(err)}`);
         if (this.stderrTail.length > 50) this.stderrTail.shift();
       }
     }
+    for (const listener of [...this.threadListeners]) {
+      try {
+        listener(snap);
+      } catch (err) {
+        this.stderrTail.push(`[threadListener] ${err instanceof Error ? err.message : String(err)}`);
+        if (this.stderrTail.length > 50) this.stderrTail.shift();
+      }
+    }
+    this.notifyWaiters();
   }
 
   public listThreads(): ThreadSnapshot[] {
@@ -1392,6 +1410,38 @@ export class CodexAppServerBridge {
       .map((id) => this.threads.get(id))
       .filter((t): t is InternalThread => Boolean(t))
       .map((t) => this.toSnapshot(t));
+  }
+
+  /**
+   * Event-driven wait: wakes immediately when ANY thread in projectId transitions to a terminal or waiting_approval state.
+   */
+  public async waitForProjectEvent(
+    projectId: string,
+    knownEventSeq: number,
+    getProjectEventSeq: () => number,
+    timeoutMs = 30_000
+  ): Promise<{ wokeByEvent: boolean; eventSeq: number }> {
+    if (getProjectEventSeq() > knownEventSeq) {
+      return { wokeByEvent: true, eventSeq: getProjectEventSeq() };
+    }
+    const clampedMs = Math.max(200, Math.min(timeoutMs, 120_000));
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.waiters.delete(check);
+        resolve({ wokeByEvent: false, eventSeq: getProjectEventSeq() });
+      }, clampedMs);
+      timer.unref();
+      const check = () => {
+        const cur = getProjectEventSeq();
+        if (cur > knownEventSeq) {
+          clearTimeout(timer);
+          this.waiters.delete(check);
+          resolve({ wokeByEvent: true, eventSeq: cur });
+        }
+      };
+      this.waiters.add(check);
+      check();
+    });
   }
 
   public async interrupt(threadId: string): Promise<ThreadSnapshot | null> {

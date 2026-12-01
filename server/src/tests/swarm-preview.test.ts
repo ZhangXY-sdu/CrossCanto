@@ -138,6 +138,9 @@ test("Swarm Bridge, Codex Rich Trace, Multi-Format Previewer Security & P0 Regre
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "swarm-preview-test", version: "0.4.0" }, { capabilities: {} });
 
+  const prevBrainRoot = process.env.DUO_TEAM_SWARM_BRAIN_ROOT;
+  process.env.DUO_TEAM_SWARM_BRAIN_ROOT = dir;
+
   try {
     await Promise.all([duo.server.connect(serverTransport), client.connect(clientTransport)]);
 
@@ -148,7 +151,7 @@ test("Swarm Bridge, Codex Rich Trace, Multi-Format Previewer Security & P0 Regre
     const pid = (initRes.structuredContent as { project: { id: string } }).project.id;
 
     // 1. Register Antigravity Swarm session & verify cross-model atomic file locks
-    const planPath = path.join(dir, ".system_generated", "swarm", "plan.json");
+    const planPath = path.join(dir, "conv-test-01", ".system_generated", "swarm", "plan.json");
     await client.callTool({
       name: "team_swarm_sync",
       arguments: {
@@ -305,6 +308,8 @@ test("Swarm Bridge, Codex Rich Trace, Multi-Format Previewer Security & P0 Regre
     ).structuredContent as { revision: number; unchanged?: boolean };
     assert.equal(dash2.unchanged, true, "Unchanged revision poll must return minimal payload");
   } finally {
+    if (prevBrainRoot === undefined) delete process.env.DUO_TEAM_SWARM_BRAIN_ROOT;
+    else process.env.DUO_TEAM_SWARM_BRAIN_ROOT = prevBrainRoot;
     await client.close().catch(() => undefined);
     await duo.bridge.close();
     duo.ledger.close();

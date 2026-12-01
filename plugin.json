@@ -1,8 +1,8 @@
 {
   "name": "duo-team",
   "displayName": "Duo-Team (Gemini + GPT)",
-  "version": "0.5.0",
-  "description": "Subscription-native Multi-Gemini (Antigravity + Swarm) × Multi-GPT (Codex CLI) collaboration workbench with 6 teamwork modes, Swarm bridge, Codex step trace & built-in PPT/Word/PDF/LaTeX/Image previewer, strict project isolation, and multi-tier subscription adaptation.",
+  "version": "0.6.0",
+  "description": "Subscription-native Multi-Gemini (Antigravity + Swarm) × Multi-GPT (Codex CLI) collaboration workbench with sandboxed VerifyGuard, atomic DAG dispatch, AI Research Experiment & Citation Ledger, Git Worktree Safe Merge Wizard, event-driven Swarm bridge, and built-in multi-format deliverable previewer.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "启动 Duo-Team 规划执行模式：先检查 Codex 状态，然后制定项目任务拆解计划并让 Codex 评审",

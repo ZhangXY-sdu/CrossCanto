@@ -1,7 +1,7 @@
 {
   "name": "duo-team",
-  "version": "0.5.0",
-  "description": "Subscription-native Multi-Gemini (Antigravity / Swarm) + Multi-GPT (OpenAI Codex CLI) collaboration workbench with Swarm bridge, Codex step trace & multi-format previewer (PPTX/DOCX/PDF/LaTeX/Images), strict project isolation, multi-tier subscription adaptation, intelligent DAG scheduler, and SQLite FTS5 memory.",
+  "version": "0.6.0",
+  "description": "Subscription-native Multi-Gemini (Antigravity / Swarm) + Multi-GPT (OpenAI Codex CLI) collaboration workbench with sandboxed VerifyGuard, atomic DAG dispatch, lease file locks, event-driven Swarm bridge, AI Research Experiment & Citation Ledger, Git Worktree Diff/Merge Wizard, and built-in PPTX/DOCX/PDF/LaTeX/Image previewer.",
   "author": "ZhangXY-sdu",
   "homepage": "https://github.com/ZhangXY-sdu/duo-team#readme",
   "repository": {
