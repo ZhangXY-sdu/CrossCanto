@@ -5,6 +5,12 @@ import {
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps";
 import { z } from "zod";
+import {
+  ArtifactPreviewModal,
+  CATEGORY_BADGE,
+  type ArtifactCategory,
+  type ArtifactPreviewResult,
+} from "./components/ArtifactPreviewModal";
 
 type TabKey = "models" | "board" | "workers" | "feed" | "artifacts";
 type RolePresetKey = "planner" | "executor" | "reviewer";
@@ -141,6 +147,85 @@ interface PendingApproval {
   createdAt: string;
 }
 
+interface ActivityEntry {
+  id: string;
+  type: string;
+  title: string;
+  status: string;
+  detail?: string;
+  durationMs?: number | null;
+  exitCode?: number | null;
+  paths?: string[];
+  imagePath?: string;
+  hasDetail?: boolean;
+  timestamp: string;
+}
+
+interface ActivityDetailRecord {
+  id: string;
+  type: string;
+  title: string;
+  status: string;
+  timestamp: string;
+  durationMs?: number | null;
+  exitCode?: number | null;
+  command?: string;
+  cwd?: string;
+  output?: string;
+  omittedBytes?: number;
+  diff?: string;
+  reasoningText?: string;
+  paths?: string[];
+  imagePath?: string;
+  revisedPrompt?: string;
+}
+
+interface ProducedArtifactInfo {
+  path: string;
+  name: string;
+  category: ArtifactCategory;
+  source: string;
+  timestamp: string;
+}
+
+interface SwarmSessionState {
+  sessionId: string;
+  title: string;
+  goal: string;
+  coordinatorName: string;
+  planPath: string | null;
+  members: Array<{
+    name: string;
+    engine: "gemini" | "codex";
+    role: string;
+    model: string;
+    workspaceMode: string;
+    status: string;
+    focus: string;
+    ownedPaths: string[];
+    threadId?: string | null;
+    updatedAt: string;
+  }>;
+  fileLocks: Array<{
+    relPath: string;
+    ownerName: string;
+    engine: "gemini" | "codex";
+    note: string;
+    claimedAt: string;
+  }>;
+  recentRelays: Array<{
+    id: string;
+    direction: string;
+    fromMember: string;
+    toTarget: string;
+    summary: string;
+    artifacts: string[];
+    threadId: string | null;
+    createdAt: string;
+  }>;
+  updatedAt: string;
+}
+
 interface ThreadSnapshot {
   threadId: string;
   role: string;
@@ -161,7 +246,9 @@ interface ThreadSnapshot {
     model: string | null;
     effort: string | null;
   }>;
-  activities: Array<{ id: string; type: string; title: string; status: string; detail?: string; timestamp: string }>;
+  activities: ActivityEntry[];
+  inspectedImages?: string[];
+  producedArtifacts?: ProducedArtifactInfo[];
   pendingApprovals: PendingApproval[];
   updatedAt: string;
 }
@@ -248,6 +335,8 @@ interface WorkflowPresetRecord {
 }
 
 interface DashboardState {
+  revision?: number;
+  unchanged?: boolean;
   projects: ProjectRecord[];
   activeProject: ProjectRecord | null;
   globalSettings?: GlobalModelSettings;
@@ -270,6 +359,7 @@ interface DashboardState {
   memoryItems?: MemoryItemRecord[];
   pinnedFiles?: PinnedFileRecord[];
   workflowPresets?: WorkflowPresetRecord[];
+  swarm?: SwarmSessionState;
   schedule?: ScheduleAnalysis;
   codex: {
     connected: boolean;
@@ -314,6 +404,15 @@ interface WorkspaceInspectState {
     byExtension: Record<string, number>;
   } | null;
   pinnedFiles?: PinnedFileRecord[];
+  deliverables?: Array<{
+    path: string;
+    relPath: string;
+    name: string;
+    ext: string;
+    category: ArtifactCategory;
+    sizeBytes: number;
+    modifiedAt: string;
+  }>;
   toolchain: Array<{
     id: string;
     label: string;
@@ -608,14 +707,22 @@ export function AppView() {
   const [reworkNotes, setReworkNotes] = useState<Record<string, string>>({});
   const [resumeInputs, setResumeInputs] = useState<Record<string, string>>({});
   const [memoryDraft, setMemoryDraft] = useState("");
+  const [isMemoryDirty, setIsMemoryDirty] = useState(false);
   const [newProjectPath, setNewProjectPath] = useState("");
   const [newProjectName, setNewProjectName] = useState("");
   const [newProjectForceNew, setNewProjectForceNew] = useState(true);
   const [showNewProjectDrawer, setShowNewProjectDrawer] = useState(false);
   const [expandedThreads, setExpandedThreads] = useState<Record<string, boolean>>({});
+  const [expandedActivityKey, setExpandedActivityKey] = useState<Record<string, boolean>>({});
+  const [activityDetails, setActivityDetails] = useState<Record<string, ActivityDetailRecord | null>>({});
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [previewData, setPreviewData] = useState<ArtifactPreviewResult | null>(null);
   const [feedNewestFirst, setFeedNewestFirst] = useState(true);
   const syncInFlightRef = useRef(false);
   const reqSeqRef = useRef(0);
+  const knownRevisionRef = useRef<number | undefined>(undefined);
   const [customModelId, setCustomModelId] = useState("");
   const [showCustomModel, setShowCustomModel] = useState(false);
   const [showSquadDrawer, setShowSquadDrawer] = useState(false);
@@ -702,7 +809,7 @@ export function AppView() {
   }, [tab, state?.tasks.length, state?.messages.length, state?.codex.activeThreads.length, state?.memoryItems?.length]);
 
   useEffect(() => {
-    const app = new App({ name: "Duo-Team Workbench", version: "0.4.0" }, {});
+    const app = new App({ name: "Duo-Team Workbench", version: "0.5.0" }, {});
     appRef.current = app;
 
     app.ontoolresult = (result) => {
@@ -797,24 +904,33 @@ export function AppView() {
     return { hasSides: left.length > 0 || right.length > 0, left, right };
   }, [sortedMessages]);
 
-  // Dual-speed continuous silent sync: 1.2s when running/pending approval, 3s when idle, plus instant sync on focus/tab switch
+  useEffect(() => {
+    knownRevisionRef.current = state?.revision;
+  }, [state?.revision]);
+
+  // Dual-speed continuous silent sync with incremental revision check & hidden-tab pause (fixes P1-2)
   useEffect(() => {
     if (!autoSync) return;
     const intervalMs = runningCount > 0 || pendingApprovals.length > 0 ? 1200 : 3000;
     const silentSync = () => {
       const app = appRef.current;
       if (!app || syncInFlightRef.current) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
       syncInFlightRef.current = true;
       const mySeq = reqSeqRef.current;
       app
         .callServerTool({
           name: "ui_dashboard_state",
-          arguments: { project: activeProject?.id, includeCodexStatus: false },
+          arguments: {
+            project: activeProject?.id,
+            includeCodexStatus: false,
+            knownRevision: knownRevisionRef.current,
+          },
         })
         .then((res) => {
           if (mySeq !== reqSeqRef.current) return;
           const sc = res.structuredContent as DashboardState | undefined;
-          if (sc) setState(sc);
+          if (sc && !sc.unchanged) setState(sc);
         })
         .catch(() => undefined)
         .finally(() => {
@@ -838,20 +954,35 @@ export function AppView() {
   }, [autoSync, runningCount, pendingApprovals.length, activeProject?.id]);
 
   useEffect(() => {
+    setWsInspect(null);
+    setPreviewOpen(false);
+    setPreviewData(null);
+    setIsMemoryDirty(false);
+  }, [activeProject?.id]);
+
+  useEffect(() => {
     if (tab === "artifacts") inspectWorkspace(activeProject?.id);
     if (autoSync && appRef.current && !syncInFlightRef.current) {
+      syncInFlightRef.current = true;
       const mySeq = reqSeqRef.current;
       appRef.current
         .callServerTool({
           name: "ui_dashboard_state",
-          arguments: { project: activeProject?.id, includeCodexStatus: false },
+          arguments: {
+            project: activeProject?.id,
+            includeCodexStatus: false,
+            knownRevision: knownRevisionRef.current,
+          },
         })
         .then((res) => {
           if (mySeq !== reqSeqRef.current) return;
           const sc = res.structuredContent as DashboardState | undefined;
-          if (sc) setState(sc);
+          if (sc && !sc.unchanged) setState(sc);
         })
-        .catch(() => undefined);
+        .catch(() => undefined)
+        .finally(() => {
+          syncInFlightRef.current = false;
+        });
     }
   }, [tab, activeProject?.id]);
 
@@ -868,9 +999,12 @@ export function AppView() {
       });
       if (mySeq !== reqSeqRef.current) return;
       const sc = res.structuredContent as DashboardState | undefined;
-      if (sc) {
+      if (sc && !sc.unchanged) {
         setState(sc);
-        setMemoryDraft(sc.memory?.content ?? "");
+        if (!isMemoryDirty || (project && project !== activeProject?.id)) {
+          setMemoryDraft(sc.memory?.content ?? "");
+          setIsMemoryDirty(false);
+        }
         if (restartCodex) setNotice(`已同步最新模型目录（共 ${sc.codex.models.length} 个模型）`);
       }
     } catch (err) {
@@ -951,6 +1085,7 @@ export function AppView() {
   async function updateModelConfig(patch: Record<string, unknown>, toastMsg?: string) {
     const app = appRef.current;
     if (!app) return;
+    reqSeqRef.current += 1;
     setLoading(true);
     try {
       const res = await app.callServerTool({
@@ -1165,6 +1300,7 @@ export function AppView() {
   async function humanDecision(taskId: string, decision: "accept" | "rework" | "block") {
     const app = appRef.current;
     if (!app || !activeProject) return;
+    reqSeqRef.current += 1;
     setLoading(true);
     try {
       const res = await app.callServerTool({
@@ -1186,11 +1322,12 @@ export function AppView() {
     const app = appRef.current;
     const text = (steerInputs[threadId] ?? "").trim();
     if (!app || !text) return;
+    reqSeqRef.current += 1;
     setLoading(true);
     try {
       await app.callServerTool({
         name: "codex_message",
-        arguments: { threadId, text, steerIfRunning: true, async: true },
+        arguments: { threadId, project: activeProject?.id, text, steerIfRunning: true, async: true },
       });
       setSteerInputs((p) => ({ ...p, [threadId]: "" }));
       await refresh();
@@ -1206,11 +1343,12 @@ export function AppView() {
     const app = appRef.current;
     const text = (resumeInputs[threadId] ?? "").trim();
     if (!app || !text) return;
+    reqSeqRef.current += 1;
     setLoading(true);
     try {
       await app.callServerTool({
         name: "codex_message",
-        arguments: { threadId, text, cwd, steerIfRunning: true, async: true },
+        arguments: { threadId, project: activeProject?.id, text, cwd, steerIfRunning: true, async: true },
       });
       setResumeInputs((p) => ({ ...p, [threadId]: "" }));
       await refresh();
@@ -1240,12 +1378,14 @@ export function AppView() {
   async function saveMemory() {
     const app = appRef.current;
     if (!app || !activeProject) return;
+    reqSeqRef.current += 1;
     setLoading(true);
     try {
       await app.callServerTool({
         name: "team_memory",
         arguments: { project: activeProject.id, action: "replace", content: memoryDraft },
       });
+      setIsMemoryDirty(false);
       await refresh();
       setNotice("共享记忆已保存");
     } catch (err) {
@@ -1273,6 +1413,7 @@ export function AppView() {
   async function togglePinFile(relPath: string, currentlyPinned: boolean) {
     const app = appRef.current;
     if (!app || !activeProject) return;
+    reqSeqRef.current += 1;
     setLoading(true);
     try {
       const res = await app.callServerTool({
@@ -1304,6 +1445,7 @@ export function AppView() {
   async function addMemoryItemFromUi() {
     const app = appRef.current;
     if (!app || !activeProject || !newMemTitle.trim() || !newMemContent.trim()) return;
+    reqSeqRef.current += 1;
     setLoading(true);
     try {
       const res = await app.callServerTool({
@@ -1339,6 +1481,7 @@ export function AppView() {
   async function mutateMemoryItem(memoryId: string, action: "toggle_pin" | "delete") {
     const app = appRef.current;
     if (!app || !activeProject) return;
+    reqSeqRef.current += 1;
     setLoading(true);
     try {
       const res = await app.callServerTool({
@@ -1570,13 +1713,90 @@ export function AppView() {
     const app = appRef.current;
     if (!app || !activeProject) return;
     const abs = relOrAbsPath.startsWith("/") ? relOrAbsPath : `${activeProject.rootPath.replace(/\/$/, "")}/${relOrAbsPath}`;
+    const encodedPath = abs
+      .split("/")
+      .map((seg) => encodeURIComponent(seg))
+      .join("/");
     try {
       await app.request(
-        { method: "com.google.antigravity/toggle-aux-pane", params: { tabType: "fileView", uri: `file://${abs}` } } as unknown as Parameters<App["request"]>[0],
+        { method: "com.google.antigravity/toggle-aux-pane", params: { tabType: "fileView", uri: `file://${encodedPath}` } } as unknown as Parameters<App["request"]>[0],
         z.object({ isError: z.boolean().optional() }).passthrough()
       );
     } catch {
       setNotice(`文件路径: ${abs}`);
+    }
+  }
+
+  async function openArtifactPreview(filePath: string) {
+    const app = appRef.current;
+    if (!app || !activeProject) return;
+    setPreviewOpen(true);
+    setPreviewLoading(true);
+    setPreviewError(null);
+    try {
+      const res = await app.callServerTool({
+        name: "ui_preview_artifact",
+        arguments: { projectId: activeProject.id, filePath },
+      });
+      if (res.isError) {
+        const txt = (res.content as Array<{ text?: string }> | undefined)?.[0]?.text ?? "无法预览该文件";
+        setPreviewError(txt);
+        setPreviewData(null);
+      } else {
+        const sc = res.structuredContent as ArtifactPreviewResult | undefined;
+        setPreviewData(sc ?? null);
+      }
+    } catch (err) {
+      setPreviewError(err instanceof Error ? err.message : String(err));
+      setPreviewData(null);
+    } finally {
+      setPreviewLoading(false);
+    }
+  }
+
+  async function toggleActivityDetail(threadId: string, act: ActivityEntry) {
+    const key = `${threadId}:${act.id}`;
+    const willOpen = !expandedActivityKey[key];
+    setExpandedActivityKey((p) => ({ ...p, [key]: willOpen }));
+    if (!willOpen || !act.hasDetail) return;
+    const app = appRef.current;
+    if (!app) return;
+    try {
+      const res = await app.callServerTool({
+        name: "ui_thread_activity_detail",
+        arguments: { threadId, activityId: act.id },
+      });
+      const sc = res.structuredContent as { found?: boolean; detail?: ActivityDetailRecord | null } | undefined;
+      if (sc?.detail) {
+        setActivityDetails((p) => ({ ...p, [key]: sc.detail! }));
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  async function relayGptDigestToSwarm() {
+    const app = appRef.current;
+    if (!app || !activeProject) return;
+    reqSeqRef.current += 1;
+    setLoading(true);
+    try {
+      const res = await app.callServerTool({
+        name: "team_swarm_relay",
+        arguments: { project: activeProject.id, action: "to_swarm" },
+      });
+      const sc = res.structuredContent as { digest?: string; eventCount?: number } | undefined;
+      const digest = sc?.digest ?? (res.content as Array<{ text?: string }> | undefined)?.[0]?.text ?? "";
+      if (digest && canMessage) {
+        await sendToConversation(`请将以下 GPT/Codex 最新进展与产物同步给当前 Antigravity Swarm 留言板：\n\n${digest}`);
+      } else if (digest) {
+        setNotice(`已生成 Swarm 同步摘要（${sc?.eventCount ?? 0} 条线程动态）`);
+      }
+      await refresh();
+    } catch (err) {
+      setNotice(`同步失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setLoading(false);
     }
   }
 
@@ -1651,6 +1871,15 @@ export function AppView() {
                   <IconFile />
                   <span className="tree-name">{node.name}</span>
                   {node.gitStatus && <span className="pill running" style={{ fontSize: 10 }}>{node.gitStatus}</span>}
+                </button>
+                <button
+                  type="button"
+                  className="btn sm ghost"
+                  style={{ padding: "2px 6px", fontSize: 11 }}
+                  onClick={() => openArtifactPreview(node.path)}
+                  title={`在工作台内直接预览 ${node.path}`}
+                >
+                  预览
                 </button>
                 <button
                   type="button"
@@ -2804,9 +3033,14 @@ export function AppView() {
                           {t.artifacts.length > 0 && (
                             <div className="row">
                               {t.artifacts.map((a) => (
-                                <button key={a} className="btn sm" onClick={() => openWorkspaceFile(a)}>
-                                  <IconFile /> {a}
-                                </button>
+                                <div key={a} className="row" style={{ gap: 3 }}>
+                                  <button className="btn sm" onClick={() => openArtifactPreview(a)} title="工作台内置预览">
+                                    👁️ {a}
+                                  </button>
+                                  <button className="btn sm ghost" style={{ padding: "2px 6px", fontSize: 11 }} onClick={() => openWorkspaceFile(a)} title="在侧栏打开原文件">
+                                    <IconFile />
+                                  </button>
+                                </div>
                               ))}
                             </div>
                           )}
@@ -2875,12 +3109,68 @@ export function AppView() {
               <div className="row">
                 <span className="section-title">本项目 GPT 线程 ({sortedActiveThreads.length})</span>
                 <span className="pill codex">并发上限 {effectiveCfg.maxParallelCodex ?? 4}</span>
-                <span className="muted" style={{ fontSize: 11.5 }}>运行中与最新线程自动置顶</span>
+                <span className="muted" style={{ fontSize: 11.5 }}>运行中与最新线程自动置顶 · 点步骤展开详细思考/命令/图片/产物预览</span>
               </div>
-              <button className="btn sm primary" onClick={() => setShowSquadDrawer((v) => !v)}>
-                {showSquadDrawer ? "收起启动台" : "+ 多开 / 启动 Subagent"}
-              </button>
+              <div className="row">
+                {activeProject && sortedActiveThreads.length > 0 && (
+                  <button
+                    type="button"
+                    className="btn sm"
+                    disabled={loading}
+                    onClick={relayGptDigestToSwarm}
+                    title="汇总当前 GPT 线程进展、产出文件与图片，一键同步给 Antigravity Swarm 留言板"
+                  >
+                    <IconSend /> 同步给 Gemini Swarm
+                  </button>
+                )}
+                <button className="btn sm primary" onClick={() => setShowSquadDrawer((v) => !v)}>
+                  {showSquadDrawer ? "收起启动台" : "+ 多开 / 启动 Subagent"}
+                </button>
+              </div>
             </div>
+
+            {/* Hybrid Multi-Gemini × Multi-GPT Swarm Bridge Status Card */}
+            {state?.swarm && (state.swarm.members.length > 0 || state.swarm.fileLocks.length > 0 || state.swarm.recentRelays.length > 0) && (
+              <div className="card subtle" style={{ padding: "10px 12px", gap: 8 }}>
+                <div className="row-between">
+                  <div className="row">
+                    <span className="pill gemini">Multi-Gemini × Multi-GPT Swarm 联动</span>
+                    <strong style={{ fontSize: 12.5 }}>{state.swarm.title || "混合蜂群会话"}</strong>
+                  </div>
+                  <span className="muted" style={{ fontSize: 11 }}>
+                    Gemini 成员 {state.swarm.members.filter((m) => m.engine === "gemini").length} · GPT 线程 {sortedActiveThreads.length} · 文件锁 {state.swarm.fileLocks.length}
+                  </span>
+                </div>
+                {state.swarm.members.length > 0 && (
+                  <div className="row" style={{ gap: 6 }}>
+                    {state.swarm.members.map((m) => (
+                      <span
+                        key={m.name}
+                        className={`pill ${m.engine === "gemini" ? "gemini" : "codex"}`}
+                        title={m.focus || m.role}
+                      >
+                        {m.engine === "gemini" ? "Ge" : "GPT"} @{m.name} · {m.status}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                {state.swarm.fileLocks.length > 0 && (
+                  <div className="row" style={{ gap: 6 }}>
+                    <span className="muted" style={{ fontSize: 11 }}>跨模型文件写锁：</span>
+                    {state.swarm.fileLocks.slice(0, 6).map((lk) => (
+                      <span key={lk.relPath} className="pill todo" style={{ fontSize: 10.5, fontFamily: "var(--mono)" }}>
+                        🔒 {lk.relPath} ({lk.ownerName})
+                      </span>
+                    ))}
+                  </div>
+                )}
+                {state.swarm.recentRelays.length > 0 && (
+                  <div className="muted" style={{ fontSize: 11.5 }}>
+                    最新联动：{state.swarm.recentRelays[0].fromMember} → {state.swarm.recentRelays[0].toTarget}：{state.swarm.recentRelays[0].summary.slice(0, 120)}
+                  </div>
+                )}
+              </div>
+            )}
 
             {(otherProjectsThreads.length > 0 || otherProjectsApprovalCount > 0) && (
               <div className="card subtle" style={{ padding: "8px 12px" }}>
@@ -3105,22 +3395,187 @@ export function AppView() {
                         ))}
                       </div>
                     )}
-                    {t.activities.length > 0 && (
-                      <div className="muted">最近活动：{t.activities.slice(-3).map((a) => `${a.title} [${a.status}]`).join(" · ")}</div>
+                    {/* Inspected Images Strip (What images GPT opened/looked at) */}
+                    {t.inspectedImages && t.inspectedImages.length > 0 && (
+                      <div className="row" style={{ padding: "6px 8px", borderRadius: 8, background: "var(--indigo-soft)", gap: 6 }}>
+                        <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--indigo)" }}>
+                          🖼️ GPT 查看过的图片 ({t.inspectedImages.length})：
+                        </span>
+                        {t.inspectedImages.map((img) => {
+                          const base = img.split("/").pop() || img;
+                          return (
+                            <button
+                              key={img}
+                              type="button"
+                              className="btn sm"
+                              style={{ padding: "2px 8px", fontSize: 11.5 }}
+                              onClick={() => openArtifactPreview(img)}
+                            >
+                              👁️ {base}
+                            </button>
+                          );
+                        })}
+                      </div>
                     )}
+
+                    {/* Produced Deliverables Strip (PPT / Word / TeX / PDF / Images / Tables) */}
+                    {t.producedArtifacts && t.producedArtifacts.length > 0 && (
+                      <div className="row" style={{ padding: "6px 8px", borderRadius: 8, background: "var(--emerald-soft)", gap: 6 }}>
+                        <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--emerald)" }}>
+                          📦 本线程产出文件 ({t.producedArtifacts.length})：
+                        </span>
+                        {t.producedArtifacts.map((art) => {
+                          const meta = CATEGORY_BADGE[art.category] ?? CATEGORY_BADGE.other;
+                          return (
+                            <div key={art.path} className="row" style={{ gap: 3 }}>
+                              <button
+                                type="button"
+                                className="btn sm"
+                                style={{ padding: "2px 8px", fontSize: 11.5 }}
+                                onClick={() => openArtifactPreview(art.path)}
+                                title={`内置预览 ${art.path}`}
+                              >
+                                {meta.icon} 预览 {art.name}
+                              </button>
+                              <button
+                                type="button"
+                                className="btn sm ghost"
+                                style={{ padding: "2px 5px", fontSize: 11 }}
+                                onClick={() => openWorkspaceFile(art.path)}
+                                title="在侧栏打开原文件"
+                              >
+                                <IconFile />
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {/* Codex-Style Interactive Execution & Thinking Step Timeline */}
+                    {t.activities.length > 0 && (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                        <div className="row-between">
+                          <span className="muted" style={{ fontWeight: 600, fontSize: 11.5 }}>
+                            详细思考与执行轨迹（共 {t.activities.length} 步 · 点击展开命令输出 / Diff / 思考全文）
+                          </span>
+                        </div>
+                        <div className="trace-list">
+                          {[...t.activities].reverse().slice(0, isExpanded ? 30 : 5).map((act) => {
+                            const key = `${t.threadId}:${act.id}`;
+                            const openStep = Boolean(expandedActivityKey[key]);
+                            const detail = activityDetails[key];
+                            const typeMeta: Record<string, { icon: string; label: string; cls: string }> = {
+                              reasoning: { icon: "💭", label: "思考", cls: "gemini" },
+                              command: { icon: "⚡", label: "命令", cls: "codex" },
+                              file: { icon: "✏️", label: "改文件", cls: "done" },
+                              image_view: { icon: "🖼️", label: "看图片", cls: "gemini" },
+                              image_gen: { icon: "🎨", label: "生成图", cls: "done" },
+                              search: { icon: "🔍", label: "搜索", cls: "todo" },
+                              mcp: { icon: "🔧", label: "工具", cls: "todo" },
+                              plan: { icon: "📋", label: "计划", cls: "gemini" },
+                              subagent: { icon: "🤖", label: "子代理", cls: "codex" },
+                              steer: { icon: "🧭", label: "插话", cls: "awaiting_human" },
+                              approval: { icon: "🛡️", label: "审批", cls: "awaiting_human" },
+                            };
+                            const tm = typeMeta[act.type] ?? { icon: "•", label: act.type, cls: "todo" };
+                            return (
+                              <div key={act.id} className="trace-item">
+                                <button
+                                  type="button"
+                                  className="trace-head"
+                                  onClick={() => toggleActivityDetail(t.threadId, act)}
+                                >
+                                  <span className={`pill ${tm.cls}`} style={{ fontSize: 10, padding: "1px 6px" }}>
+                                    {tm.icon} {tm.label}
+                                  </span>
+                                  <span className="trace-title" title={act.title}>{act.title}</span>
+                                  {act.imagePath && (
+                                    <span
+                                      className="pill gemini"
+                                      style={{ fontSize: 10, cursor: "pointer" }}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        openArtifactPreview(act.imagePath!);
+                                      }}
+                                    >
+                                      👁️ 看图
+                                    </span>
+                                  )}
+                                  {act.detail && <span className="muted" style={{ fontSize: 10.5, fontFamily: "var(--mono)" }}>{act.detail}</span>}
+                                  <span className={`pill ${act.status}`} style={{ fontSize: 10, padding: "1px 6px" }}>{act.status}</span>
+                                </button>
+                                {openStep && (
+                                  <div className="trace-detail-box">
+                                    {act.imagePath && (
+                                      <div className="row-between">
+                                        <span className="muted" style={{ fontFamily: "var(--mono)", fontSize: 11 }}>{act.imagePath}</span>
+                                        <button type="button" className="btn sm primary" onClick={() => openArtifactPreview(act.imagePath!)}>
+                                          🖼️ 预览该图片
+                                        </button>
+                                      </div>
+                                    )}
+                                    {act.paths && act.paths.length > 0 && (
+                                      <div className="row" style={{ gap: 4 }}>
+                                        {act.paths.map((fp) => (
+                                          <button key={fp} type="button" className="btn sm" onClick={() => openArtifactPreview(fp)}>
+                                            👁️ 预览 {fp.split("/").pop()}
+                                          </button>
+                                        ))}
+                                      </div>
+                                    )}
+                                    {detail?.command && (
+                                      <div className="muted" style={{ fontFamily: "var(--mono)", fontSize: 11 }}>
+                                        $ {detail.command}
+                                      </div>
+                                    )}
+                                    {detail?.reasoningText && (
+                                      <pre className="code-block" style={{ maxHeight: 200 }}>{detail.reasoningText}</pre>
+                                    )}
+                                    {detail?.output && (
+                                      <pre className="code-block" style={{ maxHeight: 200 }}>{detail.output}</pre>
+                                    )}
+                                    {detail?.diff && (
+                                      <pre className="code-block" style={{ maxHeight: 220 }}>{detail.diff}</pre>
+                                    )}
+                                    {detail?.revisedPrompt && (
+                                      <div className="muted" style={{ fontSize: 11.5 }}>提示词：{detail.revisedPrompt}</div>
+                                    )}
+                                    {!detail && !act.imagePath && !(act.paths && act.paths.length) && (
+                                      <div className="muted" style={{ fontSize: 11.5 }}>{act.detail || "该步骤无额外详情输出"}</div>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
                     <div className="row">
                       <input
                         type="text"
                         style={{ flex: 1 }}
-                        placeholder="实时插话纠偏 (Steer) 或追加返工指令..."
+                        placeholder="实时插话纠偏 (Steer) 或追加返工指令（回车发送）..."
                         value={steerInputs[t.threadId] ?? ""}
                         onChange={(e) => setSteerInputs((p) => ({ ...p, [t.threadId]: e.target.value }))}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" && !e.shiftKey && (steerInputs[t.threadId] ?? "").trim()) {
+                            e.preventDefault();
+                            steerCodex(t.threadId);
+                          }
+                        }}
                       />
-                      <button className="btn primary" onClick={() => steerCodex(t.threadId)}>
+                      <button
+                        className="btn primary"
+                        disabled={loading || !(steerInputs[t.threadId] ?? "").trim()}
+                        onClick={() => steerCodex(t.threadId)}
+                      >
                         <IconSend /> 发送
                       </button>
                       {t.status === "running" && (
-                        <button className="btn rose" onClick={() => controlCodex("interrupt", { threadId: t.threadId })}>中断</button>
+                        <button className="btn rose" disabled={loading} onClick={() => controlCodex("interrupt", { threadId: t.threadId })}>中断</button>
                       )}
                     </div>
                   </div>
@@ -3320,6 +3775,33 @@ export function AppView() {
                         </div>
                       );
                     })()}
+
+                    {/* Quick Deliverables Preview Strip (PPT / Word / PDF / LaTeX / Images / Spreadsheets) */}
+                    {wsInspect?.deliverables && wsInspect.deliverables.length > 0 && (
+                      <div className="card subtle" style={{ padding: "8px 10px", gap: 6 }}>
+                        <div className="row-between">
+                          <span style={{ fontWeight: 600, fontSize: 12 }}>📦 近期产出文件（PPT / Word / PDF / TeX / 图表）</span>
+                          <span className="muted" style={{ fontSize: 11 }}>点击直接预览</span>
+                        </div>
+                        <div className="row" style={{ gap: 5, maxHeight: 105, overflow: "auto" }}>
+                          {wsInspect.deliverables.slice(0, 14).map((d) => {
+                            const meta = CATEGORY_BADGE[d.category] ?? CATEGORY_BADGE.other;
+                            return (
+                              <button
+                                key={d.path}
+                                type="button"
+                                className="btn sm"
+                                style={{ padding: "3px 8px", fontSize: 11.5 }}
+                                onClick={() => openArtifactPreview(d.path)}
+                                title={d.relPath}
+                              >
+                                {meta.icon} {d.name}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
 
                     {pinnedList.length > 0 && (
                       <div className="row" style={{ padding: "6px 8px", borderRadius: 8, background: "var(--indigo-soft)" }}>
@@ -3548,7 +4030,14 @@ export function AppView() {
                       <div className={`drawer ${showRawMemory ? "open" : ""}`}>
                         <div className="drawer-inner">
                           <div style={{ display: "flex", flexDirection: "column", gap: 8, paddingTop: 8 }}>
-                            <textarea rows={10} value={memoryDraft} onChange={(e) => setMemoryDraft(e.target.value)} />
+                            <textarea
+                              rows={10}
+                              value={memoryDraft}
+                              onChange={(e) => {
+                                setMemoryDraft(e.target.value);
+                                setIsMemoryDirty(true);
+                              }}
+                            />
                             <div className="row-between">
                               <span className="muted">上方备忘条目会自动同步到这份文档里</span>
                               <button className="btn sm primary" onClick={saveMemory} disabled={loading}>保存原文</button>
@@ -3564,6 +4053,16 @@ export function AppView() {
           </div>
         )}
       </main>
+
+      <ArtifactPreviewModal
+        open={previewOpen}
+        loading={previewLoading}
+        error={previewError}
+        preview={previewData}
+        onClose={() => setPreviewOpen(false)}
+        onOpenInSidePane={(p) => openWorkspaceFile(p)}
+        onPreviewAnother={(p) => openArtifactPreview(p)}
+      />
     </div>
   );
 }

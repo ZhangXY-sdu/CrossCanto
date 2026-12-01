@@ -1,7 +1,7 @@
 {
   "name": "duo-team",
-  "version": "0.4.0",
-  "description": "Subscription-native Gemini (Antigravity) + GPT (OpenAI Codex CLI) multi-agent collaboration plugin with multi-tier subscription adaptation, intelligent DAG scheduling, self-healing verification, SQLite FTS5 tiered memory, and an embedded MCP App workbench.",
+  "version": "0.5.0",
+  "description": "Subscription-native Multi-Gemini (Antigravity / Swarm) + Multi-GPT (OpenAI Codex CLI) collaboration workbench with Swarm bridge, Codex step trace & multi-format previewer (PPTX/DOCX/PDF/LaTeX/Images), strict project isolation, multi-tier subscription adaptation, intelligent DAG scheduler, and SQLite FTS5 memory.",
   "author": "ZhangXY-sdu",
   "homepage": "https://github.com/ZhangXY-sdu/duo-team#readme",
   "repository": {

@@ -159,7 +159,7 @@ export async function checkCodexUpdate(): Promise<CodexUpdateCheckResult> {
   ]);
 
   const latestVersion = remote.version;
-  const updateAvailable = Boolean(currentVersion && latestVersion && currentVersion !== latestVersion);
+  const updateAvailable = Boolean(currentVersion && latestVersion && compareSemver(latestVersion, currentVersion) > 0);
   let message = "";
   if (updateAvailable) {
     message = `发现新版本：${currentVersion} → ${latestVersion}（来源：${installMethod}）`;
@@ -182,6 +182,37 @@ export async function checkCodexUpdate(): Promise<CodexUpdateCheckResult> {
   };
 }
 
+let upgradeJobSeq = 0;
+let activeUpgradeChild: ReturnType<typeof spawn> | null = null;
+let activeUpgradeTimer: NodeJS.Timeout | null = null;
+
+function compareSemver(a: string, b: string): number {
+  const pa = a.split(".").map((n) => parseInt(n, 10) || 0);
+  const pb = b.split(".").map((n) => parseInt(n, 10) || 0);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const da = pa[i] ?? 0;
+    const db = pb[i] ?? 0;
+    if (da !== db) return da - db;
+  }
+  return 0;
+}
+
+export function cancelUpgradeJob(): void {
+  if (activeUpgradeTimer) {
+    clearTimeout(activeUpgradeTimer);
+    activeUpgradeTimer = null;
+  }
+  if (activeUpgradeChild && activeUpgradeChild.exitCode === null) {
+    try {
+      activeUpgradeChild.kill("SIGTERM");
+    } catch {
+      // ignore
+    }
+  }
+  activeUpgradeChild = null;
+}
+
 export function getUpgradeJobState(): UpgradeJobState {
   return { ...activeJob };
 }
@@ -190,6 +221,21 @@ export async function startCodexUpgradeAsync(onComplete?: () => Promise<void> | 
   if (activeJob.status === "running") {
     return { ...activeJob };
   }
+
+  // Synchronously claim lock before any await (prevents TOCTOU double-spawn)
+  const myJobId = ++upgradeJobSeq;
+  activeJob = {
+    status: "running",
+    installMethod: "unknown",
+    command: "",
+    previousVersion: null,
+    currentVersion: null,
+    upgraded: false,
+    message: "正在检查本机 Codex CLI 安装方式...",
+    output: "",
+    startedAt: new Date().toISOString(),
+    finishedAt: null,
+  };
 
   const env = buildPathEnv(false);
   const binaryPath = findExecutable("codex", env);
@@ -203,7 +249,7 @@ export async function startCodexUpgradeAsync(onComplete?: () => Promise<void> | 
       upgraded: false,
       message: "未找到本机 codex 可执行文件。",
       output: "",
-      startedAt: new Date().toISOString(),
+      startedAt: activeJob.startedAt,
       finishedAt: new Date().toISOString(),
     };
     return { ...activeJob };
@@ -217,6 +263,7 @@ export async function startCodexUpgradeAsync(onComplete?: () => Promise<void> | 
   }
   const installMethod = detectInstallMethod(realPath);
   const previousVersion = await readLocalVersion(binaryPath, env);
+  if (myJobId !== upgradeJobSeq) return { ...activeJob };
 
   let cmd = "";
   let args: string[] = [];
@@ -239,7 +286,7 @@ export async function startCodexUpgradeAsync(onComplete?: () => Promise<void> | 
       upgraded: false,
       message: "无法识别安装方式，请手动运行 brew upgrade --cask codex 或 npm i -g @openai/codex@latest。",
       output: "",
-      startedAt: new Date().toISOString(),
+      startedAt: activeJob.startedAt,
       finishedAt: new Date().toISOString(),
     };
     return { ...activeJob };
@@ -255,26 +302,65 @@ export async function startCodexUpgradeAsync(onComplete?: () => Promise<void> | 
     upgraded: false,
     message: `正在后台执行 ${commandText}...`,
     output: "",
-    startedAt: new Date().toISOString(),
+    startedAt: activeJob.startedAt,
     finishedAt: null,
   };
 
   const child = spawn(cmd, args, { env, stdio: ["ignore", "pipe", "pipe"] });
+  activeUpgradeChild = child;
+  let settled = false;
+
+  // Hard 5-minute safety timeout with SIGTERM -> SIGKILL fallback
+  activeUpgradeTimer = setTimeout(() => {
+    if (settled || myJobId !== upgradeJobSeq) return;
+    activeJob.output = `${activeJob.output}\n[timeout] 升级超时（5分钟），正在终止进程...`.slice(-4000);
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      // ignore
+    }
+    setTimeout(() => {
+      if (child.exitCode === null) {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+      }
+    }, 5000).unref();
+  }, 5 * 60 * 1000);
+  activeUpgradeTimer.unref();
+
   const appendLog = (chunk: Buffer) => {
+    if (myJobId !== upgradeJobSeq) return;
     activeJob.output = `${activeJob.output}${chunk.toString("utf8")}`.slice(-4000);
   };
   child.stdout.on("data", appendLog);
   child.stderr.on("data", appendLog);
 
+  const clearTimerAndRef = () => {
+    if (activeUpgradeTimer) {
+      clearTimeout(activeUpgradeTimer);
+      activeUpgradeTimer = null;
+    }
+    if (activeUpgradeChild === child) activeUpgradeChild = null;
+  };
+
   child.on("error", (err) => {
+    if (settled || myJobId !== upgradeJobSeq) return;
+    settled = true;
+    clearTimerAndRef();
     activeJob.status = "failed";
     activeJob.message = `启动更新命令失败: ${err.message}`;
     activeJob.finishedAt = new Date().toISOString();
   });
 
   child.on("close", async (code) => {
+    if (settled || myJobId !== upgradeJobSeq) return;
+    settled = true;
+    clearTimerAndRef();
     const newVersion = await readLocalVersion(binaryPath, env);
-    const upgraded = Boolean(newVersion && newVersion !== previousVersion);
+    const upgraded = Boolean(newVersion && previousVersion ? compareSemver(newVersion, previousVersion) > 0 : newVersion && newVersion !== previousVersion);
     activeJob.currentVersion = newVersion ?? previousVersion;
     activeJob.upgraded = upgraded;
     if (code === 0) {

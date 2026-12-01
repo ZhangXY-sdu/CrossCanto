@@ -16,7 +16,7 @@ function makeTmpDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-test("TeamLedger: project init, DAG dependencies, memory, messages, model locks, and verification", () => {
+test("TeamLedger: project init, DAG dependencies, memory, messages, model locks, and verification", async () => {
   const dataDir = makeTmpDir("duo-data-");
   const projDir = makeTmpDir("duo-proj-");
   const ledger = new TeamLedger(dataDir);
@@ -98,11 +98,11 @@ test("TeamLedger: project init, DAG dependencies, memory, messages, model locks,
     assert.equal(t1.ready, true);
     assert.equal(t2.ready, false);
 
-    const vFail = ledger.runVerification(project.id, "T1");
+    const vFail = await ledger.runVerification(project.id, "T1");
     assert.equal(vFail.passed, false);
 
     fs.writeFileSync(path.join(projDir, "output.json"), JSON.stringify({ n: 100, source: "public" }), "utf8");
-    const vPass = ledger.runVerification(project.id, "T1");
+    const vPass = await ledger.runVerification(project.id, "T1");
     assert.equal(vPass.passed, true);
     assert.equal(vPass.exitCode, 0);
 
@@ -164,6 +164,8 @@ test("TeamLedger: project init, DAG dependencies, memory, messages, model locks,
           plan: [],
           subAgents: [],
           activities: [],
+          inspectedImages: [],
+          producedArtifacts: [],
           pendingApprovals: [],
           updatedAt: new Date(Date.now() - 10 * 60 * 1000).toISOString(),
         },

@@ -1,9 +1,18 @@
 import { DatabaseSync } from "node:sqlite";
 import { createHash, randomUUID } from "node:crypto";
-import { execSync, spawnSync } from "node:child_process";
+import { execSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import type { ChatGptPlanTier, GooglePlanTier } from "../scheduler/subscriptions.js";
+import {
+  createEmptySwarmState,
+  normalizeLockPath,
+  type FileLockRecord,
+  type SwarmMemberRecord,
+  type SwarmMemberStatus,
+  type SwarmRelayEvent,
+  type SwarmSessionState,
+} from "../swarm/bridge.js";
 
 export type CollaborationMode =
   | "plan_execute"
@@ -209,15 +218,50 @@ const DEFAULT_MEMORY_TEMPLATE = (name: string, rootPath: string) => `# 项目共
 - （记录原始数据、核心脚本、论文稿件与关键产出路径）
 `;
 
+function writeFileAtomic(filePath: string, content: string): void {
+  const tmp = `${filePath}.${randomUUID().slice(0, 6)}.tmp`;
+  fs.writeFileSync(tmp, content, "utf8");
+  fs.renameSync(tmp, filePath);
+}
+
+function hashFileStream(absPath: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const hash = createHash("sha256");
+    const stream = fs.createReadStream(absPath);
+    stream.on("data", (chunk) => hash.update(chunk));
+    stream.on("error", reject);
+    stream.on("end", () => resolve(hash.digest("hex").slice(0, 16)));
+  });
+}
+
+function withTransaction<T>(db: DatabaseSync, fn: () => T): T {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const result = fn();
+    db.exec("COMMIT");
+    return result;
+  } catch (err) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      // ignore rollback error
+    }
+    throw err;
+  }
+}
+
 export class TeamLedger {
   private readonly registryDb: DatabaseSync;
   private readonly projectDbs = new Map<string, DatabaseSync>();
+  private readonly revisions = new Map<string, number>();
 
   constructor(private readonly dataDir: string) {
     fs.mkdirSync(dataDir, { recursive: true });
     this.registryDb = new DatabaseSync(path.join(dataDir, "registry.sqlite"));
     this.registryDb.exec(`
       PRAGMA journal_mode = WAL;
+      PRAGMA busy_timeout = 5000;
+      PRAGMA synchronous = NORMAL;
       CREATE TABLE IF NOT EXISTS projects (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
@@ -690,6 +734,8 @@ export class TeamLedger {
     const db = new DatabaseSync(path.join(dir, "ledger.sqlite"));
     db.exec(`
       PRAGMA journal_mode = WAL;
+      PRAGMA busy_timeout = 5000;
+      PRAGMA synchronous = NORMAL;
       CREATE TABLE IF NOT EXISTS tasks (
         id TEXT PRIMARY KEY,
         title TEXT NOT NULL,
@@ -750,6 +796,49 @@ export class TeamLedger {
         note TEXT NOT NULL DEFAULT '',
         pinned_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS swarm_session (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        session_id TEXT NOT NULL DEFAULT '',
+        title TEXT NOT NULL DEFAULT '',
+        goal TEXT NOT NULL DEFAULT '',
+        coordinator_name TEXT NOT NULL DEFAULT 'coordinator',
+        plan_path TEXT,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS swarm_members (
+        name TEXT PRIMARY KEY,
+        engine TEXT NOT NULL DEFAULT 'gemini',
+        role TEXT NOT NULL DEFAULT '',
+        model TEXT NOT NULL DEFAULT '',
+        workspace_mode TEXT NOT NULL DEFAULT 'inherit',
+        status TEXT NOT NULL DEFAULT 'waiting',
+        focus TEXT NOT NULL DEFAULT '',
+        owned_paths TEXT NOT NULL DEFAULT '[]',
+        thread_id TEXT,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS file_locks (
+        rel_path TEXT PRIMARY KEY,
+        owner_name TEXT NOT NULL,
+        engine TEXT NOT NULL DEFAULT 'gemini',
+        note TEXT NOT NULL DEFAULT '',
+        claimed_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS swarm_relays (
+        id TEXT PRIMARY KEY,
+        direction TEXT NOT NULL,
+        from_member TEXT NOT NULL,
+        to_target TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        artifacts TEXT NOT NULL DEFAULT '[]',
+        thread_id TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_messages_task_created ON messages(task_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_runs_updated ON runs(updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_memory_pin_updated ON memory_items(pinned DESC, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_swarm_relays_created ON swarm_relays(created_at DESC);
     `);
     try {
       db.exec(`
@@ -803,34 +892,37 @@ export class TeamLedger {
     const tags = (input.tags ?? []).map((t) => t.trim()).filter(Boolean);
     const refs = (input.refs ?? []).map((r) => r.trim()).filter(Boolean);
 
-    db.prepare(
-      `INSERT INTO memory_items (id, category, title, content, tags, pinned, source_agent, refs, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      id,
-      input.category,
-      input.title.trim(),
-      input.content.trim(),
-      JSON.stringify(tags),
-      input.pinned ? 1 : 0,
-      input.sourceAgent ?? "Team",
-      JSON.stringify(refs),
-      ts,
-      ts
-    );
-    try {
-      db.prepare("INSERT INTO memory_fts (id, title, content, tags) VALUES (?, ?, ?, ?)").run(
+    withTransaction(db, () => {
+      db.prepare(
+        `INSERT INTO memory_items (id, category, title, content, tags, pinned, source_agent, refs, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
         id,
+        input.category,
         input.title.trim(),
         input.content.trim(),
-        tags.join(" ")
+        JSON.stringify(tags),
+        input.pinned ? 1 : 0,
+        input.sourceAgent ?? "Team",
+        JSON.stringify(refs),
+        ts,
+        ts
       );
-    } catch {
-      // ignore if FTS unavailable
-    }
+      try {
+        db.prepare("INSERT INTO memory_fts (id, title, content, tags) VALUES (?, ?, ?, ?)").run(
+          id,
+          input.title.trim(),
+          input.content.trim(),
+          tags.join(" ")
+        );
+      } catch {
+        // ignore if FTS unavailable
+      }
+    });
     this.syncMemoryMarkdown(project.id);
     this.touchProject(project.id);
-    return this.searchMemoryItems(project.id, {}).find((m) => m.id === id)!;
+    const inserted = db.prepare("SELECT * FROM memory_items WHERE id = ?").get(id) as Record<string, unknown>;
+    return this.mapMemoryItem(inserted);
   }
 
   public toggleMemoryPin(projectId: string, memoryId: string, pinned?: boolean): MemoryItemRecord {
@@ -850,15 +942,18 @@ export class TeamLedger {
     const project = this.getProject(projectId);
     if (!project) throw new Error(`项目不存在: ${projectId}`);
     const db = this.getProjectDb(project);
-    const info = db.prepare("DELETE FROM memory_items WHERE id = ?").run(memoryId);
-    try {
-      db.prepare("DELETE FROM memory_fts WHERE id = ?").run(memoryId);
-    } catch {
-      // ignore
-    }
+    const deleted = withTransaction(db, () => {
+      const info = db.prepare("DELETE FROM memory_items WHERE id = ?").run(memoryId);
+      try {
+        db.prepare("DELETE FROM memory_fts WHERE id = ?").run(memoryId);
+      } catch {
+        // ignore
+      }
+      return Number(info.changes ?? 0) > 0;
+    });
     this.syncMemoryMarkdown(project.id);
     this.touchProject(project.id);
-    return Number(info.changes ?? 0) > 0;
+    return deleted;
   }
 
   public searchMemoryItems(
@@ -927,12 +1022,19 @@ export class TeamLedger {
     if (!project) return;
     const items = this.searchMemoryItems(project.id, { limit: 100 });
     const pinnedFiles = this.listPinnedFiles(project.id);
-    if (items.length === 0 && pinnedFiles.length === 0) return;
 
     const memPath = path.join(this.teamDir(project), "memory.md");
     const existing = fs.existsSync(memPath) ? fs.readFileSync(memPath, "utf8") : DEFAULT_MEMORY_TEMPLATE(project.name, project.rootPath);
     const marker = "<!-- DUO-TEAM-STRUCTURED-MEMORY -->";
     const basePart = existing.includes(marker) ? existing.slice(0, existing.indexOf(marker)).trimEnd() : existing.trimEnd();
+
+    // Clean stale auto-synced section when all structured items & pinned files are cleared
+    if (items.length === 0 && pinnedFiles.length === 0) {
+      if (existing.includes(marker)) {
+        writeFileAtomic(memPath, `${basePart}\n`);
+      }
+      return;
+    }
 
     const catLabel: Record<MemoryCategory, string> = {
       decision: "已确认决策",
@@ -957,7 +1059,7 @@ export class TeamLedger {
         lines.push(`- **${pinMark}${m.title}**（${m.sourceAgent}）：${m.content}`);
       }
     }
-    fs.writeFileSync(memPath, `${lines.join("\n")}\n`, "utf8");
+    writeFileAtomic(memPath, `${lines.join("\n")}\n`);
   }
 
   public listPinnedFiles(projectId: string): PinnedFileRecord[] {
@@ -1112,13 +1214,14 @@ export class TeamLedger {
     this.getProjectDb(project);
     const memPath = path.join(this.teamDir(project), "memory.md");
     const next = mode === "append" ? `${fs.readFileSync(memPath, "utf8").trimEnd()}\n\n${content.trim()}\n` : content;
-    fs.writeFileSync(memPath, next, "utf8");
+    writeFileAtomic(memPath, next);
     this.touchProject(project.id);
     return { path: memPath, content: next };
   }
 
   private touchProject(projectId: string): void {
     this.registryDb.prepare("UPDATE projects SET updated_at = ? WHERE id = ?").run(nowIso(), projectId);
+    this.bumpRevision(projectId);
   }
 
   public createTask(
@@ -1312,10 +1415,23 @@ export class TeamLedger {
     if (!project) throw new Error(`项目不存在: ${projectId}`);
     const db = this.getProjectDb(project);
     const limit = opts?.limit ?? 100;
+    // Always fetch the LATEST N messages, then return in ascending chronological order (fixes P0-3 truncation bug)
     const rows = (
       opts?.taskId
-        ? db.prepare("SELECT * FROM messages WHERE task_id = ? ORDER BY created_at ASC LIMIT ?").all(opts.taskId, limit)
-        : db.prepare("SELECT * FROM messages ORDER BY created_at ASC LIMIT ?").all(limit)
+        ? db
+            .prepare(
+              `SELECT * FROM (
+                 SELECT *, rowid AS _rid FROM messages WHERE task_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?
+               ) ORDER BY created_at ASC, _rid ASC`
+            )
+            .all(opts.taskId, limit)
+        : db
+            .prepare(
+              `SELECT * FROM (
+                 SELECT *, rowid AS _rid FROM messages ORDER BY created_at DESC, rowid DESC LIMIT ?
+               ) ORDER BY created_at ASC, _rid ASC`
+            )
+            .all(limit)
     ) as Record<string, unknown>[];
 
     return rows.map((r) => ({
@@ -1330,6 +1446,267 @@ export class TeamLedger {
       refs: safeJsonParse<string[]>(r.refs, []),
       createdAt: String(r.created_at),
     }));
+  }
+
+  public getRevision(projectId?: string | null): number {
+    const key = projectId ?? "__global__";
+    return this.revisions.get(key) ?? 1;
+  }
+
+  public bumpRevision(projectId?: string | null): number {
+    const key = projectId ?? "__global__";
+    const next = (this.revisions.get(key) ?? 1) + 1;
+    this.revisions.set(key, next);
+    return next;
+  }
+
+  public findProjectByThreadId(threadId: string): ProjectRecord | null {
+    for (const p of this.listProjects()) {
+      try {
+        const db = this.getProjectDb(p);
+        const row = db.prepare("SELECT thread_id FROM runs WHERE thread_id = ? LIMIT 1").get(threadId);
+        if (row) return p;
+      } catch {
+        // ignore
+      }
+    }
+    return null;
+  }
+
+  public getSwarmState(projectId: string): SwarmSessionState {
+    const project = this.getProject(projectId);
+    if (!project) return createEmptySwarmState();
+    const db = this.getProjectDb(project);
+    const sRow = db.prepare("SELECT * FROM swarm_session WHERE id = 1").get() as Record<string, unknown> | undefined;
+    const mRows = db.prepare("SELECT * FROM swarm_members ORDER BY updated_at DESC").all() as Record<string, unknown>[];
+    const lRows = db.prepare("SELECT * FROM file_locks ORDER BY claimed_at DESC").all() as Record<string, unknown>[];
+    const rRows = db.prepare("SELECT * FROM swarm_relays ORDER BY created_at DESC LIMIT 30").all() as Record<string, unknown>[];
+
+    return {
+      sessionId: sRow ? String(sRow.session_id ?? "") : "",
+      title: sRow ? String(sRow.title ?? "") : "",
+      goal: sRow ? String(sRow.goal ?? "") : "",
+      coordinatorName: sRow ? String(sRow.coordinator_name ?? "coordinator") : "coordinator",
+      planPath: sRow?.plan_path ? String(sRow.plan_path) : null,
+      members: mRows.map((r) => ({
+        name: String(r.name),
+        engine: (String(r.engine) === "codex" ? "codex" : "gemini") as "gemini" | "codex",
+        role: String(r.role ?? ""),
+        model: String(r.model ?? ""),
+        workspaceMode: (String(r.workspace_mode || "inherit") as SwarmMemberRecord["workspaceMode"]),
+        status: (String(r.status || "waiting") as SwarmMemberStatus),
+        focus: String(r.focus ?? ""),
+        ownedPaths: safeJsonParse<string[]>(r.owned_paths, []),
+        threadId: r.thread_id ? String(r.thread_id) : null,
+        updatedAt: String(r.updated_at),
+      })),
+      fileLocks: lRows.map((r) => ({
+        relPath: String(r.rel_path),
+        ownerName: String(r.owner_name),
+        engine: (String(r.engine) === "codex" ? "codex" : "gemini") as "gemini" | "codex",
+        note: String(r.note ?? ""),
+        claimedAt: String(r.claimed_at),
+      })),
+      recentRelays: rRows.map((r) => ({
+        id: String(r.id),
+        direction: String(r.direction) as SwarmRelayEvent["direction"],
+        fromMember: String(r.from_member),
+        toTarget: String(r.to_target),
+        summary: String(r.summary),
+        artifacts: safeJsonParse<string[]>(r.artifacts, []),
+        threadId: r.thread_id ? String(r.thread_id) : null,
+        createdAt: String(r.created_at),
+      })),
+      updatedAt: sRow ? String(sRow.updated_at) : nowIso(),
+    };
+  }
+
+  public upsertSwarmSession(
+    projectId: string,
+    input: {
+      sessionId?: string;
+      title?: string;
+      goal?: string;
+      coordinatorName?: string;
+      planPath?: string | null;
+      members?: Array<{
+        name: string;
+        engine?: "gemini" | "codex";
+        role?: string;
+        model?: string;
+        workspaceMode?: "inherit" | "share" | "branch";
+        status?: SwarmMemberStatus;
+        focus?: string;
+        ownedPaths?: string[];
+        threadId?: string | null;
+      }>;
+    }
+  ): SwarmSessionState {
+    const project = this.getProject(projectId);
+    if (!project) throw new Error(`项目不存在: ${projectId}`);
+    const db = this.getProjectDb(project);
+    const cur = this.getSwarmState(project.id);
+    const ts = nowIso();
+    withTransaction(db, () => {
+      db.prepare(
+        `INSERT INTO swarm_session (id, session_id, title, goal, coordinator_name, plan_path, updated_at)
+         VALUES (1, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           session_id = excluded.session_id,
+           title = excluded.title,
+           goal = excluded.goal,
+           coordinator_name = excluded.coordinator_name,
+           plan_path = excluded.plan_path,
+           updated_at = excluded.updated_at`
+      ).run(
+        input.sessionId ?? (cur.sessionId || `swarm-${randomUUID().slice(0, 6)}`),
+        input.title !== undefined ? input.title : cur.title,
+        input.goal !== undefined ? input.goal : cur.goal,
+        input.coordinatorName ?? (cur.coordinatorName || "coordinator"),
+        input.planPath !== undefined ? input.planPath : cur.planPath,
+        ts
+      );
+      if (input.members?.length) {
+        const stmt = db.prepare(
+          `INSERT INTO swarm_members (name, engine, role, model, workspace_mode, status, focus, owned_paths, thread_id, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(name) DO UPDATE SET
+             engine = excluded.engine,
+             role = excluded.role,
+             model = excluded.model,
+             workspace_mode = excluded.workspace_mode,
+             status = excluded.status,
+             focus = excluded.focus,
+             owned_paths = excluded.owned_paths,
+             thread_id = excluded.thread_id,
+             updated_at = excluded.updated_at`
+        );
+        for (const m of input.members) {
+          stmt.run(
+            m.name.trim(),
+            m.engine ?? "gemini",
+            m.role ?? "",
+            m.model ?? "",
+            m.workspaceMode ?? "inherit",
+            m.status ?? "working",
+            m.focus ?? "",
+            JSON.stringify(m.ownedPaths ?? []),
+            m.threadId ?? null,
+            ts
+          );
+        }
+      }
+    });
+    this.touchProject(project.id);
+    return this.getSwarmState(project.id);
+  }
+
+  public claimFileLocks(
+    projectId: string,
+    ownerName: string,
+    engine: "gemini" | "codex",
+    paths: string[],
+    note = ""
+  ): { ok: boolean; claimed: FileLockRecord[]; conflicts: FileLockRecord[] } {
+    const project = this.getProject(projectId);
+    if (!project) throw new Error(`项目不存在: ${projectId}`);
+    const db = this.getProjectDb(project);
+    const normalized = paths.map((p) => normalizeLockPath(p, project.rootPath)).filter(Boolean);
+    const ts = nowIso();
+    const conflicts: FileLockRecord[] = [];
+    const claimed: FileLockRecord[] = [];
+
+    withTransaction(db, () => {
+      for (const rel of normalized) {
+        const existing = db.prepare("SELECT * FROM file_locks WHERE rel_path = ?").get(rel) as Record<string, unknown> | undefined;
+        if (existing && String(existing.owner_name) !== ownerName) {
+          conflicts.push({
+            relPath: String(existing.rel_path),
+            ownerName: String(existing.owner_name),
+            engine: (String(existing.engine) === "codex" ? "codex" : "gemini"),
+            note: String(existing.note ?? ""),
+            claimedAt: String(existing.claimed_at),
+          });
+        }
+      }
+      if (conflicts.length === 0) {
+        const upsert = db.prepare(
+          `INSERT INTO file_locks (rel_path, owner_name, engine, note, claimed_at)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(rel_path) DO UPDATE SET note = excluded.note, claimed_at = excluded.claimed_at`
+        );
+        for (const rel of normalized) {
+          upsert.run(rel, ownerName, engine, note, ts);
+          claimed.push({ relPath: rel, ownerName, engine, note, claimedAt: ts });
+        }
+      }
+    });
+
+    if (conflicts.length === 0) this.touchProject(project.id);
+    return { ok: conflicts.length === 0, claimed, conflicts };
+  }
+
+  public releaseFileLocks(projectId: string, ownerName: string, paths?: string[]): number {
+    const project = this.getProject(projectId);
+    if (!project) throw new Error(`项目不存在: ${projectId}`);
+    const db = this.getProjectDb(project);
+    let released = 0;
+    withTransaction(db, () => {
+      if (paths && paths.length > 0) {
+        const stmt = db.prepare("DELETE FROM file_locks WHERE rel_path = ? AND owner_name = ?");
+        for (const p of paths) {
+          const rel = normalizeLockPath(p, project.rootPath);
+          if (!rel) continue;
+          released += Number(stmt.run(rel, ownerName).changes ?? 0);
+        }
+      } else {
+        released = Number(db.prepare("DELETE FROM file_locks WHERE owner_name = ?").run(ownerName).changes ?? 0);
+      }
+    });
+    if (released > 0) this.touchProject(project.id);
+    return released;
+  }
+
+  public recordSwarmRelay(
+    projectId: string,
+    input: {
+      direction: SwarmRelayEvent["direction"];
+      fromMember: string;
+      toTarget: string;
+      summary: string;
+      artifacts?: string[];
+      threadId?: string | null;
+    }
+  ): SwarmRelayEvent {
+    const project = this.getProject(projectId);
+    if (!project) throw new Error(`项目不存在: ${projectId}`);
+    const db = this.getProjectDb(project);
+    const id = `SW-${randomUUID().slice(0, 6).toUpperCase()}`;
+    const ts = nowIso();
+    db.prepare(
+      `INSERT INTO swarm_relays (id, direction, from_member, to_target, summary, artifacts, thread_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      id,
+      input.direction,
+      input.fromMember,
+      input.toTarget,
+      input.summary,
+      JSON.stringify(input.artifacts ?? []),
+      input.threadId ?? null,
+      ts
+    );
+    this.touchProject(project.id);
+    return {
+      id,
+      direction: input.direction,
+      fromMember: input.fromMember,
+      toTarget: input.toTarget,
+      summary: input.summary,
+      artifacts: input.artifacts ?? [],
+      threadId: input.threadId ?? null,
+      createdAt: ts,
+    };
   }
 
   public saveRun(projectId: string, run: PersistedRunRecord): void {
@@ -1382,44 +1759,97 @@ export class TeamLedger {
     }));
   }
 
-  public runVerification(projectId: string, taskId: string, overrideCommand?: string): VerificationResult {
+  public async runVerification(projectId: string, taskId: string, overrideCommand?: string): Promise<VerificationResult> {
     const project = this.getProject(projectId);
     if (!project) throw new Error(`项目不存在: ${projectId}`);
     const task = this.getTask(project.id, taskId);
     if (!task) throw new Error(`任务不存在: ${taskId}`);
 
     const cwd = task.worktreePath && fs.existsSync(task.worktreePath) ? task.worktreePath : project.rootPath;
+    const realCwd = fs.realpathSync(cwd);
     const command = overrideCommand ?? task.verifyCommand;
     let exitCode: number | null = null;
     let stdout = "";
     let stderr = "";
     let cmdPassed = true;
 
+    // Non-blocking async command execution (fixes P0-4 main-thread freeze!)
     if (command && command.trim()) {
-      const res = spawnSync(command, {
-        cwd,
-        shell: true,
-        encoding: "utf8",
-        timeout: 120_000,
-        maxBuffer: 4 * 1024 * 1024,
+      const cmdRes = await new Promise<{ exitCode: number; stdout: string; stderr: string }>((resolve) => {
+        const child = spawn(command, {
+          cwd: realCwd,
+          shell: true,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        let out = "";
+        let err = "";
+        let settled = false;
+        const done = (code: number) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve({ exitCode: code, stdout: out.slice(-4000), stderr: err.slice(-4000) });
+        };
+        const timer = setTimeout(() => {
+          err = `${err}\n[timeout] 验证命令超过 120 秒已强行中止`.slice(-4000);
+          try {
+            child.kill("SIGTERM");
+            setTimeout(() => {
+              if (child.exitCode === null) {
+                try {
+                  child.kill("SIGKILL");
+                } catch {
+                  // ignore
+                }
+              }
+            }, 3000).unref();
+          } catch {
+            // ignore
+          }
+          done(124);
+        }, 120_000);
+        timer.unref();
+        child.stdout.on("data", (d: Buffer) => {
+          out = (out + d.toString("utf8")).slice(-8000);
+        });
+        child.stderr.on("data", (d: Buffer) => {
+          err = (err + d.toString("utf8")).slice(-8000);
+        });
+        child.on("error", (e) => {
+          err = (err + e.message).slice(-4000);
+          done(1);
+        });
+        child.on("close", (code) => done(code ?? 1));
       });
-      exitCode = res.status ?? (res.error ? 1 : 0);
-      stdout = (res.stdout ?? "").slice(-4000);
-      stderr = (res.stderr ?? (res.error ? res.error.message : "")).slice(-4000);
+      exitCode = cmdRes.exitCode;
+      stdout = cmdRes.stdout;
+      stderr = cmdRes.stderr;
       cmdPassed = exitCode === 0;
     }
 
-    const artifactChecks = task.artifacts.map((relPath) => {
-      const absPath = path.isAbsolute(relPath) ? relPath : path.resolve(cwd, relPath);
-      if (!fs.existsSync(absPath) || !fs.statSync(absPath).isFile()) {
-        return { path: relPath, exists: false, sizeBytes: 0, sha256: null };
-      }
-      const stat = fs.statSync(absPath);
-      const hash = stat.size <= 50 * 1024 * 1024
-        ? createHash("sha256").update(fs.readFileSync(absPath)).digest("hex").slice(0, 16)
-        : "large-file";
-      return { path: relPath, exists: true, sizeBytes: stat.size, sha256: hash };
-    });
+    const artifactChecks = await Promise.all(
+      task.artifacts.map(async (relPath) => {
+        const candidate = path.isAbsolute(relPath) ? relPath : path.resolve(realCwd, relPath);
+        if (!fs.existsSync(candidate)) {
+          return { path: relPath, exists: false, sizeBytes: 0, sha256: null };
+        }
+        try {
+          const realAbs = fs.realpathSync(candidate);
+          const relCheck = path.relative(realCwd, realAbs);
+          if (relCheck.startsWith("..") || path.isAbsolute(relCheck)) {
+            return { path: relPath, exists: false, sizeBytes: 0, sha256: "outside-workspace-blocked" };
+          }
+          const stat = fs.statSync(realAbs);
+          if (!stat.isFile()) {
+            return { path: relPath, exists: false, sizeBytes: 0, sha256: null };
+          }
+          const hash = stat.size <= 50 * 1024 * 1024 ? await hashFileStream(realAbs) : "large-file";
+          return { path: relPath, exists: true, sizeBytes: stat.size, sha256: hash };
+        } catch {
+          return { path: relPath, exists: false, sizeBytes: 0, sha256: null };
+        }
+      })
+    );
 
     const artifactsPassed = artifactChecks.every((a) => a.exists && a.sizeBytes > 0);
     const result: VerificationResult = {

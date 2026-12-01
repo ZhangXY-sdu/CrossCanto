@@ -1,7 +1,9 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import fs from "node:fs";
 import readline from "node:readline";
 import path from "node:path";
+import { classifyArtifactCategory, type ArtifactCategory } from "../ledger/preview.js";
 
 export type ApprovalPolicyMode = "on-request" | "untrusted" | "never";
 export type SandboxModeType = "read-only" | "workspace-write" | "danger-full-access";
@@ -21,10 +23,54 @@ export interface PendingApproval {
 
 export interface ActivityEntry {
   id: string;
-  type: string;
+  type:
+    | "reasoning"
+    | "command"
+    | "file"
+    | "image_view"
+    | "image_gen"
+    | "mcp"
+    | "search"
+    | "plan"
+    | "subagent"
+    | "steer"
+    | "approval"
+    | "review";
   title: string;
   status: string;
   detail?: string;
+  durationMs?: number | null;
+  exitCode?: number | null;
+  paths?: string[];
+  imagePath?: string;
+  hasDetail?: boolean;
+  timestamp: string;
+}
+
+export interface ActivityDetailRecord {
+  id: string;
+  type: ActivityEntry["type"];
+  title: string;
+  status: string;
+  timestamp: string;
+  durationMs?: number | null;
+  exitCode?: number | null;
+  command?: string;
+  cwd?: string;
+  output?: string;
+  omittedBytes?: number;
+  diff?: string;
+  reasoningText?: string;
+  paths?: string[];
+  imagePath?: string;
+  revisedPrompt?: string;
+}
+
+export interface ProducedArtifactInfo {
+  path: string;
+  name: string;
+  category: ArtifactCategory;
+  source: "file_change" | "image_gen" | "command";
   timestamp: string;
 }
 
@@ -63,6 +109,8 @@ export interface ThreadSnapshot {
   plan: PlanStep[];
   subAgents: SubAgentInfo[];
   activities: ActivityEntry[];
+  inspectedImages: string[];
+  producedArtifacts: ProducedArtifactInfo[];
   pendingApprovals: PendingApproval[];
   updatedAt: string;
 }
@@ -85,6 +133,7 @@ export interface SpawnTaskOptions {
 
 export interface SendMessageOptions {
   text: string;
+  projectId?: string | null;
   cwd?: string;
   model?: string;
   effort?: string;
@@ -102,8 +151,7 @@ interface PendingRpc {
 
 interface InternalThread extends ThreadSnapshot {
   loadedInProcess: boolean;
-  outputChunks: string[];
-  reasoningChunks: string[];
+  activityDetails: Map<string, ActivityDetailRecord>;
 }
 
 export interface CodexBridgeOptions {
@@ -114,7 +162,32 @@ export interface CodexBridgeOptions {
   onThreadUpdate?: (snapshot: ThreadSnapshot) => void;
 }
 
-const MAX_ACTIVITIES = 40;
+const MAX_ACTIVITIES = 60;
+const MAX_SUBAGENTS = 50;
+const MAX_OUTPUT_CHARS = 64_000;
+const MAX_REASONING_CHARS = 32_000;
+const MAX_DETAIL_OUTPUT_CHARS = 8_000;
+const MAX_DETAIL_DIFF_CHARS = 16_000;
+const MAX_TRACKED_ARTIFACTS = 40;
+const MAX_TRACKED_IMAGES = 30;
+const DELIVERABLE_EXT_RE = /([^\s"'`<>|()]+\.(?:pptx|ppt|docx|doc|pdf|tex|png|jpg|jpeg|webp|svg|gif|xlsx|csv))/gi;
+
+function appendBounded(current: string, delta: string, maxChars: number): string {
+  const next = current + delta;
+  if (next.length <= maxChars) return next;
+  return next.slice(next.length - maxChars);
+}
+
+function capHeadTail(text: string, maxChars: number): { text: string; omittedBytes: number } {
+  if (text.length <= maxChars) return { text, omittedBytes: 0 };
+  const headLen = Math.floor(maxChars * 0.25);
+  const tailLen = maxChars - headLen;
+  const omitted = text.length - maxChars;
+  return {
+    text: `${text.slice(0, headLen)}\n\n... [已省略 ${omitted} 字符以保护内存] ...\n\n${text.slice(text.length - tailLen)}`,
+    omittedBytes: omitted,
+  };
+}
 
 function nowIso(): string {
   return new Date().toISOString();
@@ -158,6 +231,7 @@ function summarizeApproval(method: string, params: Record<string, unknown>): str
 
 export class CodexAppServerBridge {
   private proc: ChildProcessWithoutNullStreams | null = null;
+  private rl: readline.Interface | null = null;
   private initialized = false;
   private connecting: Promise<void> | null = null;
   private connGen = 0;
@@ -213,10 +287,19 @@ export class CodexAppServerBridge {
     this.proc = child;
     this.initialized = false;
 
+    child.stdin.on("error", () => {
+      // Prevent unhandled EPIPE error from crashing the MCP server if child exits mid-write
+    });
+
     const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
-    rl.on("line", (line) => this.handleLine(line));
+    this.rl = rl;
+    rl.on("line", (line) => {
+      if (gen !== this.connGen || this.proc !== child) return;
+      this.handleLine(line);
+    });
 
     child.stderr.on("data", (chunk: Buffer) => {
+      if (gen !== this.connGen || this.proc !== child) return;
       const lines = chunk.toString("utf8").split(/\r?\n/).filter(Boolean);
       for (const l of lines) {
         this.stderrTail.push(l);
@@ -225,15 +308,17 @@ export class CodexAppServerBridge {
     });
 
     child.on("exit", (code, signal) => {
+      if (gen !== this.connGen || this.proc !== child) return;
       const reason = `codex app-server exited (code=${code}, signal=${signal})`;
-      if (this.proc === child) {
-        this.proc = null;
-        this.initialized = false;
-      }
+      this.proc = null;
+      this.rl?.close();
+      this.rl = null;
+      this.initialized = false;
       for (const t of this.threads.values()) {
         t.loadedInProcess = false;
         if (t.status === "running" || t.status === "waiting_approval") {
           t.status = "interrupted";
+          t.activeTurnId = null;
           t.lastError = reason;
           t.updatedAt = nowIso();
           this.emitThreadUpdate(t);
@@ -245,24 +330,32 @@ export class CodexAppServerBridge {
     });
 
     child.on("error", (err) => {
-      if (this.proc === child) {
-        this.proc = null;
-        this.initialized = false;
-      }
+      if (gen !== this.connGen || this.proc !== child) return;
+      this.proc = null;
+      this.rl?.close();
+      this.rl = null;
+      this.initialized = false;
       this.rejectAllPending(err);
       this.notifyWaiters();
     });
 
-    const initRes = await this.requestRaw<{ userAgent?: string }>("initialize", {
-      clientInfo: { name: "duo-team", version: "0.2.0" },
-      capabilities: null,
-    });
-    if (gen !== this.connGen) return;
-    if (typeof initRes?.userAgent === "string") {
-      this.serverUserAgent = initRes.userAgent;
+    try {
+      const initRes = await this.requestRaw<{ userAgent?: string }>("initialize", {
+        clientInfo: { name: "duo-team", version: "0.5.0" },
+        capabilities: null,
+      });
+      if (gen !== this.connGen || this.proc !== child) return;
+      if (typeof initRes?.userAgent === "string") {
+        this.serverUserAgent = initRes.userAgent;
+      }
+      this.notifyRaw("initialized");
+      this.initialized = true;
+    } catch (err) {
+      if (gen === this.connGen && this.proc === child) {
+        this.cleanupProcess("init_failed");
+      }
+      throw err;
     }
-    this.notifyRaw("initialized");
-    this.initialized = true;
   }
 
   public async reconnect(): Promise<void> {
@@ -273,18 +366,31 @@ export class CodexAppServerBridge {
   }
 
   public async close(): Promise<void> {
+    this.connGen++;
+    this.connecting = null;
     this.cleanupProcess("closed");
   }
 
   private cleanupProcess(reason: string): void {
     const child = this.proc;
     this.proc = null;
+    this.rl?.close();
+    this.rl = null;
     this.initialized = false;
     this.approvals.clear();
     this.rejectAllPending(new Error(reason));
     if (child && child.exitCode === null) {
       try {
         child.kill("SIGTERM");
+        setTimeout(() => {
+          if (child.exitCode === null) {
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              // ignore
+            }
+          }
+        }, 3000).unref();
       } catch {
         // ignore
       }
@@ -461,25 +567,100 @@ export class CodexAppServerBridge {
         thread.activeTurnId = typeof turn.id === "string" ? turn.id : thread.activeTurnId;
         thread.status = "running";
         thread.lastError = null;
-        thread.outputChunks = [];
-        thread.reasoningChunks = [];
+        thread.latestOutput = "";
+        thread.reasoningSummary = "";
         thread.updatedAt = ts;
         break;
       }
       case "item/agentMessage/delta": {
         const delta = typeof params.delta === "string" ? params.delta : "";
         if (delta) {
-          thread.outputChunks.push(delta);
-          thread.latestOutput = thread.outputChunks.join("");
+          thread.latestOutput = appendBounded(thread.latestOutput, delta, MAX_OUTPUT_CHARS);
           thread.updatedAt = ts;
         }
         break;
       }
-      case "item/reasoning/summaryTextDelta": {
+      case "item/reasoning/summaryTextDelta":
+      case "item/reasoning/textDelta": {
         const delta = typeof params.delta === "string" ? params.delta : "";
+        const itemId = typeof params.itemId === "string" && params.itemId ? params.itemId : "reasoning-live";
         if (delta) {
-          thread.reasoningChunks.push(delta);
-          thread.reasoningSummary = thread.reasoningChunks.join("");
+          thread.reasoningSummary = appendBounded(thread.reasoningSummary, delta, MAX_REASONING_CHARS);
+          const existingDetail = thread.activityDetails.get(itemId);
+          const nextReasoning = appendBounded(existingDetail?.reasoningText ?? "", delta, MAX_REASONING_CHARS);
+          this.setActivityDetail(thread, itemId, {
+            id: itemId,
+            type: "reasoning",
+            title: "思考过程",
+            status: "running",
+            timestamp: existingDetail?.timestamp ?? ts,
+            reasoningText: nextReasoning,
+          });
+          this.pushActivity(thread, {
+            id: itemId,
+            type: "reasoning",
+            title: `思考：${nextReasoning.replace(/\s+/g, " ").trim().slice(0, 96)}`,
+            status: "running",
+            hasDetail: true,
+            timestamp: ts,
+          });
+          thread.updatedAt = ts;
+        }
+        break;
+      }
+      case "item/reasoning/summaryPartAdded": {
+        if (thread.reasoningSummary && !thread.reasoningSummary.endsWith("\n")) {
+          thread.reasoningSummary = appendBounded(thread.reasoningSummary, "\n", MAX_REASONING_CHARS);
+        }
+        break;
+      }
+      case "item/commandExecution/outputDelta": {
+        const delta = typeof params.delta === "string" ? params.delta : "";
+        const itemId = typeof params.itemId === "string" ? params.itemId : "";
+        if (delta && itemId) {
+          const prev = thread.activityDetails.get(itemId);
+          const combined = (prev?.output ?? "") + delta;
+          const capped = capHeadTail(combined, MAX_DETAIL_OUTPUT_CHARS);
+          this.setActivityDetail(thread, itemId, {
+            id: itemId,
+            type: "command",
+            title: prev?.title ?? "执行终端命令",
+            status: prev?.status ?? "running",
+            timestamp: prev?.timestamp ?? ts,
+            command: prev?.command,
+            cwd: prev?.cwd,
+            output: capped.text,
+            omittedBytes: capped.omittedBytes,
+          });
+          this.pushActivity(thread, {
+            id: itemId,
+            type: "command",
+            title: prev?.title ?? "执行终端命令",
+            status: "running",
+            hasDetail: true,
+            timestamp: ts,
+          });
+          thread.updatedAt = ts;
+        }
+        break;
+      }
+      case "item/fileChange/outputDelta": {
+        const delta = typeof params.delta === "string" ? params.delta : "";
+        const itemId = typeof params.itemId === "string" ? params.itemId : "";
+        if (delta && itemId) {
+          const prev = thread.activityDetails.get(itemId);
+          const combined = (prev?.diff ?? "") + delta;
+          const capped = capHeadTail(combined, MAX_DETAIL_DIFF_CHARS);
+          this.setActivityDetail(thread, itemId, {
+            id: itemId,
+            type: "file",
+            title: prev?.title ?? "修改工作区文件",
+            status: prev?.status ?? "running",
+            timestamp: prev?.timestamp ?? ts,
+            paths: prev?.paths,
+            diff: capped.text,
+            omittedBytes: capped.omittedBytes,
+          });
           thread.updatedAt = ts;
         }
         break;
@@ -497,27 +678,201 @@ export class CodexAppServerBridge {
         const item = (params.item ?? {}) as Record<string, unknown>;
         const itemType = String(item.type ?? "");
         const itemId = String(item.id ?? randomUUID().slice(0, 8));
+        const isDone = method === "item/completed";
+
         if (itemType === "agentMessage" && typeof item.text === "string" && item.text.trim()) {
-          thread.latestOutput = item.text;
-        } else if (itemType === "reasoning" && Array.isArray(item.summary) && item.summary.length > 0) {
-          thread.reasoningSummary = item.summary.map(String).join("\n");
+          thread.latestOutput = item.text.slice(0, MAX_OUTPUT_CHARS);
+          this.extractDeliverablesFromText(thread, item.text, ts);
+        } else if (itemType === "reasoning") {
+          const summaryArr = Array.isArray(item.summary) ? item.summary.map(String).filter(Boolean) : [];
+          const contentArr = Array.isArray(item.content) ? item.content.map(String).filter(Boolean) : [];
+          const fullReasoning = [...summaryArr, ...contentArr].join("\n").trim();
+          if (fullReasoning) {
+            thread.reasoningSummary = fullReasoning.slice(0, MAX_REASONING_CHARS);
+            this.setActivityDetail(thread, itemId, {
+              id: itemId,
+              type: "reasoning",
+              title: "思考过程",
+              status: isDone ? "completed" : "running",
+              timestamp: ts,
+              reasoningText: fullReasoning.slice(0, MAX_REASONING_CHARS),
+            });
+            this.pushActivity(thread, {
+              id: itemId,
+              type: "reasoning",
+              title: `思考：${fullReasoning.replace(/\s+/g, " ").slice(0, 96)}`,
+              status: isDone ? "completed" : "running",
+              hasDetail: true,
+              timestamp: ts,
+            });
+          }
         } else if (itemType === "commandExecution") {
+          const cmd = String(item.command ?? "shell command");
+          const cwd = typeof item.cwd === "string" ? item.cwd : thread.cwd;
+          const actions = Array.isArray(item.commandActions) ? (item.commandActions as Array<Record<string, unknown>>) : [];
+          const actionSummary = actions
+            .map((a) => {
+              if (a.type === "read" && a.path) return `读取 ${path.basename(String(a.path))}`;
+              if (a.type === "search" && a.query) return `搜索 "${String(a.query).slice(0, 40)}"`;
+              if (a.type === "listFiles") return `列目录 ${a.path ? path.basename(String(a.path)) : ""}`.trim();
+              return "";
+            })
+            .filter(Boolean)
+            .slice(0, 2)
+            .join(" · ");
+          const rawOutput = typeof item.aggregatedOutput === "string" ? item.aggregatedOutput : thread.activityDetails.get(itemId)?.output ?? "";
+          const cappedOut = capHeadTail(rawOutput, MAX_DETAIL_OUTPUT_CHARS);
+          const exitCode = typeof item.exitCode === "number" ? item.exitCode : null;
+          const durationMs = typeof item.durationMs === "number" ? item.durationMs : null;
+          const status = String(item.status ?? (isDone ? "completed" : "running"));
+          const title = actionSummary ? `${actionSummary} (${cmd.slice(0, 80)})` : cmd.slice(0, 140);
+
+          this.setActivityDetail(thread, itemId, {
+            id: itemId,
+            type: "command",
+            title,
+            status,
+            timestamp: ts,
+            command: cmd,
+            cwd,
+            exitCode,
+            durationMs,
+            output: cappedOut.text,
+            omittedBytes: cappedOut.omittedBytes,
+          });
           this.pushActivity(thread, {
             id: itemId,
             type: "command",
-            title: String(item.command ?? "shell command").slice(0, 140),
-            status: String(item.status ?? (method === "item/completed" ? "completed" : "running")),
-            detail: item.exitCode !== undefined && item.exitCode !== null ? `exit=${item.exitCode}` : undefined,
+            title,
+            status,
+            exitCode,
+            durationMs,
+            detail: exitCode !== null ? `exit=${exitCode}${durationMs ? ` · ${(durationMs / 1000).toFixed(1)}s` : ""}` : undefined,
+            hasDetail: true,
             timestamp: ts,
           });
+          if (isDone) {
+            this.extractDeliverablesFromText(thread, `${cmd}\n${rawOutput}`, ts);
+          }
         } else if (itemType === "fileChange") {
-          const changes = Array.isArray(item.changes) ? item.changes : [];
-          const paths = changes.map((c: Record<string, unknown>) => String(c.path ?? "")).filter(Boolean).slice(0, 4);
+          const changes = Array.isArray(item.changes) ? (item.changes as Array<Record<string, unknown>>) : [];
+          const paths = changes.map((c) => String(c.path ?? "")).filter(Boolean);
+          const combinedDiff = changes
+            .map((c) => {
+              const p = String(c.path ?? "");
+              const diff = typeof c.diff === "string" ? c.diff : "";
+              return diff ? `--- ${p}\n${diff}` : "";
+            })
+            .filter(Boolean)
+            .join("\n\n");
+          const cappedDiff = capHeadTail(combinedDiff, MAX_DETAIL_DIFF_CHARS);
+          const status = String(item.status ?? (isDone ? "completed" : "running"));
+          const title = paths.length
+            ? `修改文件: ${paths.slice(0, 4).map((p) => path.basename(p)).join(", ")}${paths.length > 4 ? ` 等 ${paths.length} 个` : ""}`
+            : "修改工作区文件";
+
+          this.setActivityDetail(thread, itemId, {
+            id: itemId,
+            type: "file",
+            title,
+            status,
+            timestamp: ts,
+            paths,
+            diff: cappedDiff.text || thread.activityDetails.get(itemId)?.diff,
+            omittedBytes: cappedDiff.omittedBytes,
+          });
           this.pushActivity(thread, {
             id: itemId,
             type: "file",
-            title: paths.length ? `修改文件: ${paths.join(", ")}` : "修改工作区文件",
-            status: String(item.status ?? (method === "item/completed" ? "completed" : "running")),
+            title,
+            status,
+            paths: paths.slice(0, 8),
+            hasDetail: Boolean(cappedDiff.text || paths.length),
+            timestamp: ts,
+          });
+          for (const p of paths) {
+            this.trackProducedArtifact(thread, p, "file_change", ts);
+          }
+        } else if (itemType === "imageView") {
+          const imgPath = typeof item.path === "string" ? item.path : "";
+          const resolvedImg = imgPath ? (path.isAbsolute(imgPath) ? imgPath : path.resolve(thread.cwd, imgPath)) : "";
+          const title = resolvedImg ? `查看图片: ${path.basename(resolvedImg)}` : "查看图片";
+          if (resolvedImg) {
+            this.trackInspectedImage(thread, resolvedImg);
+          }
+          this.setActivityDetail(thread, itemId, {
+            id: itemId,
+            type: "image_view",
+            title,
+            status: isDone ? "completed" : "running",
+            timestamp: ts,
+            imagePath: resolvedImg || undefined,
+          });
+          this.pushActivity(thread, {
+            id: itemId,
+            type: "image_view",
+            title,
+            status: isDone ? "completed" : "running",
+            imagePath: resolvedImg || undefined,
+            hasDetail: Boolean(resolvedImg),
+            timestamp: ts,
+          });
+        } else if (itemType === "imageGeneration") {
+          const savedPath = typeof item.savedPath === "string" ? item.savedPath : "";
+          const revisedPrompt = typeof item.revisedPrompt === "string" ? item.revisedPrompt : "";
+          const resolvedImg = savedPath ? (path.isAbsolute(savedPath) ? savedPath : path.resolve(thread.cwd, savedPath)) : "";
+          const status = String(item.status ?? (isDone ? "completed" : "running"));
+          const title = resolvedImg ? `生成图片: ${path.basename(resolvedImg)}` : `生成图片 (${status})`;
+          if (resolvedImg) {
+            this.trackProducedArtifact(thread, resolvedImg, "image_gen", ts);
+          }
+          this.setActivityDetail(thread, itemId, {
+            id: itemId,
+            type: "image_gen",
+            title,
+            status,
+            timestamp: ts,
+            imagePath: resolvedImg || undefined,
+            revisedPrompt: revisedPrompt.slice(0, 600) || undefined,
+          });
+          this.pushActivity(thread, {
+            id: itemId,
+            type: "image_gen",
+            title,
+            status,
+            detail: revisedPrompt ? revisedPrompt.slice(0, 120) : undefined,
+            imagePath: resolvedImg || undefined,
+            hasDetail: Boolean(resolvedImg || revisedPrompt),
+            timestamp: ts,
+          });
+        } else if (itemType === "mcpToolCall") {
+          const srv = String(item.server ?? "mcp");
+          const toolName = String(item.tool ?? "tool");
+          const status = String(item.status ?? (isDone ? "completed" : "running"));
+          const durationMs = typeof item.durationMs === "number" ? item.durationMs : null;
+          this.pushActivity(thread, {
+            id: itemId,
+            type: "mcp",
+            title: `MCP 工具: ${srv}/${toolName}`,
+            status,
+            durationMs,
+            timestamp: ts,
+          });
+        } else if (itemType === "plan" && typeof item.text === "string" && item.text.trim()) {
+          this.setActivityDetail(thread, itemId, {
+            id: itemId,
+            type: "plan",
+            title: "制定执行计划",
+            status: isDone ? "completed" : "running",
+            timestamp: ts,
+            reasoningText: item.text.slice(0, MAX_REASONING_CHARS),
+          });
+          this.pushActivity(thread, {
+            id: itemId,
+            type: "plan",
+            title: `计划：${item.text.replace(/\s+/g, " ").slice(0, 96)}`,
+            status: isDone ? "completed" : "running",
+            hasDetail: true,
             timestamp: ts,
           });
         } else if (itemType === "collabAgentToolCall") {
@@ -534,7 +889,10 @@ export class CodexAppServerBridge {
           };
           const existingIdx = thread.subAgents.findIndex((s) => s.id === itemId);
           if (existingIdx >= 0) thread.subAgents[existingIdx] = subEntry;
-          else thread.subAgents.push(subEntry);
+          else {
+            thread.subAgents.push(subEntry);
+            if (thread.subAgents.length > MAX_SUBAGENTS) thread.subAgents.shift();
+          }
           this.pushActivity(thread, {
             id: itemId,
             type: "subagent",
@@ -557,7 +915,7 @@ export class CodexAppServerBridge {
             id: itemId,
             type: "search",
             title: `联网搜索: ${String(item.query ?? "").slice(0, 120)}`,
-            status: method === "item/completed" ? "completed" : "running",
+            status: isDone ? "completed" : "running",
             timestamp: ts,
           });
         }
@@ -584,7 +942,8 @@ export class CodexAppServerBridge {
             .filter((i) => i.type === "agentMessage" && typeof i.text === "string" && (i.text as string).trim())
             .map((i) => i.text as string);
           if (msgs.length > 0) {
-            thread.latestOutput = msgs[msgs.length - 1];
+            thread.latestOutput = msgs[msgs.length - 1].slice(0, MAX_OUTPUT_CHARS);
+            this.extractDeliverablesFromText(thread, thread.latestOutput, ts);
           }
         }
         // Clear stale approvals for this thread
@@ -607,6 +966,75 @@ export class CodexAppServerBridge {
     this.emitThreadUpdate(thread);
   }
 
+  private trackInspectedImage(thread: InternalThread, absPath: string): void {
+    if (!absPath) return;
+    if (!thread.inspectedImages.includes(absPath)) {
+      thread.inspectedImages.push(absPath);
+      if (thread.inspectedImages.length > MAX_TRACKED_IMAGES) {
+        thread.inspectedImages.shift();
+      }
+    }
+  }
+
+  private trackProducedArtifact(
+    thread: InternalThread,
+    rawPath: string,
+    source: ProducedArtifactInfo["source"],
+    ts: string
+  ): void {
+    if (!rawPath) return;
+    const abs = path.isAbsolute(rawPath) ? rawPath : path.resolve(thread.cwd, rawPath);
+    const entry: ProducedArtifactInfo = {
+      path: abs,
+      name: path.basename(abs),
+      category: classifyArtifactCategory(abs),
+      source,
+      timestamp: ts,
+    };
+    const idx = thread.producedArtifacts.findIndex((a) => a.path === abs);
+    if (idx >= 0) {
+      thread.producedArtifacts[idx] = entry;
+    } else {
+      thread.producedArtifacts.push(entry);
+      if (thread.producedArtifacts.length > MAX_TRACKED_ARTIFACTS) {
+        thread.producedArtifacts.shift();
+      }
+    }
+  }
+
+  private extractDeliverablesFromText(thread: InternalThread, text: string, ts: string): void {
+    if (!text) return;
+    const matches = text.slice(-6000).matchAll(DELIVERABLE_EXT_RE);
+    let checked = 0;
+    for (const m of matches) {
+      if (++checked > 25) break;
+      const raw = m[1].replace(/^[`"'([<{]+|[`"')\]}>.,:;]+$/g, "");
+      if (!raw || raw.startsWith("http://") || raw.startsWith("https://")) continue;
+      const abs = path.isAbsolute(raw) ? raw : path.resolve(thread.cwd, raw);
+      try {
+        if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+          this.trackProducedArtifact(thread, abs, "command", ts);
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private setActivityDetail(thread: InternalThread, id: string, detail: ActivityDetailRecord): void {
+    thread.activityDetails.set(id, detail);
+    if (thread.activityDetails.size > MAX_ACTIVITIES + 10) {
+      const oldestKey = thread.activityDetails.keys().next().value;
+      if (oldestKey) thread.activityDetails.delete(oldestKey);
+    }
+  }
+
+  public getActivityDetail(threadId: string, activityId: string): ActivityDetailRecord | null {
+    const t = this.threads.get(threadId);
+    if (!t) return null;
+    return t.activityDetails.get(activityId) ?? null;
+  }
+
   private pushActivity(thread: InternalThread, entry: ActivityEntry): void {
     const idx = thread.activities.findIndex((a) => a.id === entry.id);
     if (idx >= 0) {
@@ -614,7 +1042,9 @@ export class CodexAppServerBridge {
     } else {
       thread.activities.push(entry);
       if (thread.activities.length > MAX_ACTIVITIES) {
-        thread.activities.shift();
+        // Head-5 + tail-55 preservation so early planning/context steps are not evicted
+        const evicted = thread.activities.splice(5, 1)[0];
+        if (evicted) thread.activityDetails.delete(evicted.id);
       }
     }
   }
@@ -639,6 +1069,8 @@ export class CodexAppServerBridge {
       plan: [...t.plan],
       subAgents: [...t.subAgents],
       activities: [...t.activities],
+      inspectedImages: [...t.inspectedImages],
+      producedArtifacts: [...t.producedArtifacts],
       pendingApprovals: [...t.pendingApprovals],
       updatedAt: t.updatedAt,
     };
@@ -646,7 +1078,12 @@ export class CodexAppServerBridge {
 
   private emitThreadUpdate(t: InternalThread): void {
     if (this.onThreadUpdate) {
-      this.onThreadUpdate(this.toSnapshot(t));
+      try {
+        this.onThreadUpdate(this.toSnapshot(t));
+      } catch (err) {
+        this.stderrTail.push(`[onThreadUpdate] ${err instanceof Error ? err.message : String(err)}`);
+        if (this.stderrTail.length > 50) this.stderrTail.shift();
+      }
     }
   }
 
@@ -774,29 +1211,39 @@ export class CodexAppServerBridge {
       plan: [],
       subAgents: [],
       activities: [],
+      inspectedImages: [],
+      producedArtifacts: [],
       pendingApprovals: [],
       updatedAt: nowIso(),
       loadedInProcess: true,
-      outputChunks: [],
-      reasoningChunks: [],
+      activityDetails: new Map(),
     };
     this.threads.set(threadId, internal);
     this.emitThreadUpdate(internal);
 
-    const turnRes = await this.request<{ turn?: { id?: string } }>("turn/start", {
-      threadId,
-      cwd: opts.cwd,
-      model: opts.model ?? null,
-      effort: opts.effort ?? null,
-      approvalPolicy,
-      approvalsReviewer,
-      input: [{ type: "text", text: opts.prompt, text_elements: [] }],
-    });
-
-    if (turnRes?.turn?.id) {
-      internal.activeTurnId = turnRes.turn.id;
+    try {
+      const turnRes = await this.request<{ turn?: { id?: string } }>("turn/start", {
+        threadId,
+        cwd: opts.cwd,
+        model: opts.model ?? null,
+        effort: opts.effort ?? null,
+        approvalPolicy,
+        approvalsReviewer,
+        input: [{ type: "text", text: opts.prompt, text_elements: [] }],
+      });
+      if (turnRes?.turn?.id && internal.status === "running" && !internal.activeTurnId) {
+        internal.activeTurnId = turnRes.turn.id;
+      }
+      this.emitThreadUpdate(internal);
+    } catch (err) {
+      internal.status = "failed";
+      internal.activeTurnId = null;
+      internal.lastError = err instanceof Error ? err.message : String(err);
+      internal.updatedAt = nowIso();
+      this.emitThreadUpdate(internal);
+      this.notifyWaiters();
+      throw err;
     }
-    this.emitThreadUpdate(internal);
 
     if (opts.async) {
       return this.toSnapshot(internal);
@@ -846,7 +1293,7 @@ export class CodexAppServerBridge {
       if (!internal) {
         internal = {
           threadId: resumed.thread.id,
-          projectId: null,
+          projectId: opts.projectId ?? null,
           role: "Codex Worker (Resumed)",
           taskId: null,
           cwd: resumed.cwd ?? opts.cwd ?? process.cwd(),
@@ -863,36 +1310,50 @@ export class CodexAppServerBridge {
           plan: [],
           subAgents: [],
           activities: [],
+          inspectedImages: [],
+          producedArtifacts: [],
           pendingApprovals: [],
           updatedAt: nowIso(),
           loadedInProcess: true,
-          outputChunks: [],
-          reasoningChunks: [],
+          activityDetails: new Map(),
         };
         this.threads.set(threadId, internal);
       } else {
         internal.loadedInProcess = true;
+        if (!internal.projectId && opts.projectId) {
+          internal.projectId = opts.projectId;
+        }
       }
     }
 
     internal.status = "running";
     internal.lastError = null;
-    internal.outputChunks = [];
-    internal.reasoningChunks = [];
+    internal.latestOutput = "";
+    internal.reasoningSummary = "";
     internal.updatedAt = nowIso();
     this.emitThreadUpdate(internal);
 
-    const turnRes = await this.request<{ turn?: { id?: string } }>("turn/start", {
-      threadId,
-      cwd: opts.cwd ?? internal.cwd,
-      model: opts.model ?? internal.model ?? null,
-      effort: opts.effort ?? internal.effort ?? null,
-      input: [{ type: "text", text: opts.text, text_elements: [] }],
-    });
-    if (turnRes?.turn?.id) {
-      internal.activeTurnId = turnRes.turn.id;
+    try {
+      const turnRes = await this.request<{ turn?: { id?: string } }>("turn/start", {
+        threadId,
+        cwd: opts.cwd ?? internal.cwd,
+        model: opts.model ?? internal.model ?? null,
+        effort: opts.effort ?? internal.effort ?? null,
+        input: [{ type: "text", text: opts.text, text_elements: [] }],
+      });
+      if (turnRes?.turn?.id && internal.status === "running" && !internal.activeTurnId) {
+        internal.activeTurnId = turnRes.turn.id;
+      }
+      this.emitThreadUpdate(internal);
+    } catch (err) {
+      internal.status = "failed";
+      internal.activeTurnId = null;
+      internal.lastError = err instanceof Error ? err.message : String(err);
+      internal.updatedAt = nowIso();
+      this.emitThreadUpdate(internal);
+      this.notifyWaiters();
+      throw err;
     }
-    this.emitThreadUpdate(internal);
 
     if (opts.async) {
       return this.toSnapshot(internal);
@@ -980,17 +1441,21 @@ export class CodexAppServerBridge {
   public async resolveApproval(approvalId: string, decision: ApprovalDecision): Promise<{ ok: boolean; approval?: PendingApproval }> {
     const approval = this.approvals.get(approvalId);
     if (!approval) return { ok: false };
-    this.approvals.delete(approvalId);
 
     const payload =
       approval.method === "item/permissions/requestApproval"
-        ? { permissions: decision === "accept" || decision === "acceptForSession" ? approval.details.permissions ?? {} : {}, scope: "turn" }
+        ? {
+            permissions: decision === "accept" || decision === "acceptForSession" ? approval.details.permissions ?? {} : {},
+            scope: decision === "acceptForSession" ? "session" : "turn",
+          }
         : { decision };
 
+    // Send frame FIRST so state stays consistent if stdin fails
     this.sendFrame({
       id: approval.requestId,
       result: payload,
     });
+    this.approvals.delete(approvalId);
 
     const thread = this.threads.get(approval.threadId);
     if (thread) {
