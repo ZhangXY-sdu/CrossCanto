@@ -1,7 +1,7 @@
 {
   "name": "duo-team",
   "displayName": "Duo-Team (Gemini + GPT)",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Subscription-native Multi-Gemini (Antigravity + Swarm) × Multi-GPT (Codex CLI) collaboration workbench with sandboxed VerifyGuard, atomic DAG dispatch, AI Research Experiment & Citation Ledger, Git Worktree Safe Merge Wizard, event-driven Swarm bridge, and built-in multi-format deliverable previewer.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

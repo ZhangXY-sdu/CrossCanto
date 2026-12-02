@@ -893,7 +893,7 @@ export function AppView() {
   }, [tab, state?.tasks.length, state?.messages.length, state?.codex.activeThreads.length, state?.memoryItems?.length]);
 
   useEffect(() => {
-    const app = new App({ name: "Duo-Team Workbench", version: "0.6.0" }, {});
+    const app = new App({ name: "Duo-Team Workbench", version: "0.7.0" }, {});
     appRef.current = app;
 
     app.ontoolresult = (result) => {

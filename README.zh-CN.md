@@ -14,8 +14,9 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-0.6.0-4f46e5?style=flat-square" alt="Version" />
+  <img src="https://img.shields.io/badge/Version-0.7.0-4f46e5?style=flat-square" alt="Version" />
   <img src="https://img.shields.io/badge/Extra%20API%20Cost-%240-10b981?style=flat-square" alt="Zero Extra API Cost" />
+  <img src="https://img.shields.io/badge/Tests-27%20Passing%20(8--Class%20Chaos)-10b981?style=flat-square" alt="27 Tests Passing" />
   <img src="https://img.shields.io/badge/Multi--Agent-Gemini%20Swarm%20%C3%97%20GPT%20Codex-6366f1?style=flat-square" alt="Hybrid Swarm" />
   <img src="https://img.shields.io/badge/MCP%20Tools-35%20Ready-0ea5e9?style=flat-square" alt="35 MCP Tools" />
   <img src="https://img.shields.io/badge/Node-%3E%3D22.5%20(node%3Asqlite)-339933?style=flat-square" alt="Node 22.5+" />
@@ -27,7 +28,7 @@
 ## 目录
 
 1. [一句话让 AI 帮你自动安装（最推荐！）](#1-一句话让-ai-帮你自动安装最推荐)
-2. [核心特色总览（v0.6.0 安全加固 × AI 科研工作台 × Worktree 合并）](#2-核心特色总览v060-安全加固--ai-科研工作台--worktree-合并)
+2. [核心特色总览（v0.7.0 可靠性攻坚 × 公开实证 Benchmark × AI 科研工作台）](#2-核心特色总览v070-可靠性攻坚--公开实证-benchmark--ai-科研工作台)
 3. [设计哲学、订阅合规与全档位双订阅适配矩阵](#3-设计哲学订阅合规与全档位双订阅适配矩阵)
 4. [技术路线与系统架构](#4-技术路线与系统架构)
 5. [六大协作模式深度对比与实战 Prompt](#5-六大协作模式深度对比与实战-prompt)
@@ -69,16 +70,20 @@ cd duo-team
 
 ---
 
-## 2. 核心特色总览（v0.6.0 安全加固 × AI 科研工作台 × Worktree 合并）
+## 2. 核心特色总览（v0.7.0 可靠性攻坚 × 公开实证 Benchmark × AI 科研工作台）
 
-- **🛡️ VerifyGuard 沙箱验收守卫（v0.6.0 P0 安全加固）**：彻底告别高危 `shell: true` 直接宿主执行——自动对验收命令做三级风险分类（`safe_direct` 免 Shell 注入直接参数执行 / `requires_approval` 暂停并由用户在工作台一键单次放行或加入项目白名单 / `blocked` 硬拦截 `sudo`/`rm -rf`/`$(...)`/`curl|sh`/`git push`），自动剥离 13 类敏感密钥环境变量，并在 macOS 上默认套用 `/usr/bin/sandbox-exec` Seatbelt 沙箱（禁外网、禁读 `~/.ssh` 与 `~/.codex`、限制仅可写项目目录）。
-- **⚛️ 原子任务认领 + 租约重叠文件锁 + 事件驱动 Swarm 唤醒（v0.6.0 并发与通信加固）**：`team_auto_dispatch` 在拉起 Codex 前先经 SQLite `BEGIN IMMEDIATE` 原子认领（`claim_token` + 乐观锁 `version` + 启动失败自动回滚，5 路并发压测零重复派发）；文件锁支持规范路径归一、**目录 ↔ 子文件双向重叠冲突检测**、15 分钟 TTL 自动回收与 `renew_locks` 心跳续租；`team_swarm_relay(to_swarm)` 新增 `waitForEvent: true` 响应式事件唤醒与未读队列，同时把 `plan.json` 严格收敛在 Antigravity Swarm 官方路径边界内。
+- **🔥 崩溃恢复内核 + 8 大类故障注入实测通过（v0.7.0 可靠性攻坚）**：全面转向可靠性驱动开发——新增 `claim_token` 原子绑定与故障回收、`serverInstanceId` MCP 冷启僵尸任务自动对账（同时保护启动中任务）、`429` / 额度归零即时熔断器（击穿 60s 健康缓存）、人工审批超时看门狗与重启清理；经 8 大类真实故障注入测试（真实 `SIGKILL` 崩溃、旧事件重放竞态、真实 `StdioClientTransport` 冷启、RPC 丢包超时、额度归零与 429、双 `worker_threads` SQLite 并发写压测、Git Worktree 脏主分支/冲突回滚、审批超时与崩溃）**27/27 全绿零抖动**。
+- **🧪 公开可复现四领域 Benchmark + 真实 Dogfooding 实录（拒绝空谈，用实测说话）**：
+  - 📊 **[公开 Benchmark 实测报告（benchmarks/RESULTS.md）](./benchmarks/RESULTS.md)**（零 LLM 裁判偏差、确定性脚本自动评分，[复现指南](./benchmarks/README.md)）：在 5 文件跨学科对抗审计任务（18 项实证缺陷）中，单跑 Gemini 检出 **13/18（72.2%）**、单跑 GPT 检出 **15/18（83.3%）**，**Duo-Team 盲法并行 + 跨模型质询检出 18/18（100%，较单模型提升 +16.7~27.8 个百分点）** 且剔除 5 项过度推测；同时坦诚报告简单单文件任务单模型即可 100/100 饱和且更快。
+  - 🏗️ **[用 Duo-Team 开发 Duo-Team 实录（docs/case-study-dogfooding.md）](./docs/case-study-dogfooding.md)**：完整记录 `v0.7.0` 自身迭代的真实 DAG、双向跨模型真抓 Bug（Codex 只读挑刺 63 秒抓出 Gemini 规划中的 4 个竞态；Gemini 独立 CR 反抓出 Codex 补丁的 2 个边界缺陷）、实时 `turn/steer` 唤醒、Git Worktree 合并与 Seatbelt 沙箱验收——**整轮开发 + 8 路 Benchmark 总计仅消耗 ChatGPT Pro 周配额 `+1%`（`$0` 额外 API 费）**。
+- **🛡️ VerifyGuard 沙箱验收守卫（P0 安全加固）**：彻底告别高危 `shell: true` 直接宿主执行——自动对验收命令做三级风险分类（`safe_direct` 免 Shell 注入直接参数执行 / `requires_approval` 暂停并由用户在工作台一键单次放行或加入项目白名单 / `blocked` 硬拦截 `sudo`/`rm -rf`/`$(...)`/`curl|sh`/`git push`），自动剥离 13 类敏感密钥环境变量，并在 macOS 上默认套用 `/usr/bin/sandbox-exec` Seatbelt 沙箱（禁外网、禁读 `~/.ssh` 与 `~/.codex`、限制仅可写项目目录）。
+- **⚛️ 原子任务认领 + 租约重叠文件锁 + 事件驱动 Swarm 唤醒**：`team_auto_dispatch` 在拉起 Codex 前先经 SQLite `BEGIN IMMEDIATE` 原子认领（`claim_token` + 乐观锁 `version` + 启动失败自动回滚，5 路并发压测零重复派发）；文件锁支持规范路径归一、**目录 ↔ 子文件双向重叠冲突检测**、15 分钟 TTL 自动回收与 `renew_locks` 心跳续租；`team_swarm_relay(to_swarm)` 新增 `waitForEvent: true` 响应式事件唤醒与未读队列，同时把 `plan.json` 严格收敛在 Antigravity Swarm 官方路径边界内。
 - **🔬 AI 科研实验、回归对比与参考文献核验台账（`team_research_log` + 工作台面板）**：面向实证论文、计量经济学与科研工作流，原生提供结构化实验/回归台账——记录研究假设、识别方法（DID/IV/RDD/TWFE/ML）、数据集、样本量、核心指标、结论与可点击预览的图表产物；支持逐条标记**参考文献真实性核验状态（已核验 / 待核验 / 存疑 + DOI 与证据备注）**，一键生成横向 Markdown 对比表并导出可复现审计报告。
 - **🌿 Git Worktree 一键审查与安全合并向导（`team_worktree_manage` + 看板面板）**：多路 Codex 并行写代码后，在看板直接查看各分支领先提交数、验收状态与截取保护的统一 Diff，一键以 `--no-ff` / `--squash` 安全合入主分支——**若发生任何冲突自动 `git merge --abort` 回滚并精准列出冲突文件**，合并完一键清理临时 Worktree 与分支。
 - **$0 额外 API 费用 · 官方协议直连**：Antigravity 保持交互式宿主，`codex app-server --listen stdio://` 强制剥离 `OPENAI_API_KEY` / `CODEX_API_KEY`，100% 复用已有 Google AI + ChatGPT 个人或团队订阅，合规零封号风险。
 - **真正 Multi-Gemini × Multi-GPT 混合蜂群（Swarm Bridge）**：无缝打通 Antigravity 原生 `/swarm` 与 Duo-Team 多 GPT 编队，提供跨模型原子文件锁、事件驱动双向接力与 `Screenshot:` 视觉回报。
 - **Codex 级详细思考追踪 & 多格式产出物内置安全预览器**：完整可视化展示 GPT 的 `💭 思考`、`⚡ 命令输出`、`✏️ 文件 Diff`、`🖼️ 正在查看的图片（imageView）` 与 `🎨 生成图片`；内置预览 **PPT（`.pptx` 逐页幻灯片）**、**Word（`.docx`）**、**PDF（逐页高清图）**、**LaTeX（`.tex` 大纲+插图+编译 PDF）**、**图片**与 **CSV/XLSX**。
-- **严格跨项目隔离 + 全档位双订阅适配 + 免写 JSON 自定义工作流**：同目录可建多套隔离项目账本（`.duo-team/projects/<id>/`）；全档位自动适配 Google × ChatGPT 订阅与双窗口配额；双速 `knownRevision` 增量同步（1.2s/3s）。
+- **智能同目录复用 + 按需跨主题隔离 + 窄屏可点击展开 DAG**：同一目录不同协作阶段默认复用既有项目与完整记忆（绝不误拆丢记忆），仅在勾选「独立账本」或传 `forceNew: true` 时在同目录创建隔离账本（`.duo-team/projects/<id>/`）；DAG 节点支持自然换行、点击原地展开完整详情与顶栏一键展开/收起全部。
 
 ---
 
@@ -114,7 +119,7 @@ flowchart TB
 
     subgraph AGY["Google Antigravity 宿主（Google AI Free / Pro / Ultra / Workspace）"]
         Gemini["🧠 Gemini 主控 + /swarm 多 Gemini Workers\n（规划 / 联网 / 评审 / 独立分支）"]
-        UI["🎨 Duo-Team MCP App 内嵌工作台（v0.6.0）\n（React 19 单文件 · 1.2s/3s 增量同步 · 科研台账 · Worktree 合并 · 内置预览）"]
+        UI["🎨 Duo-Team MCP App 内嵌工作台（v0.7.0）\n（React 19 单文件 · 可展开 DAG · 科研台账 · Worktree 合并 · 内置预览）"]
     end
 
     subgraph Server["Duo-Team MCP Server（Node >= 22.5 · 35 Tools）"]
@@ -198,7 +203,7 @@ flowchart TB
    - 底部 **「六大协作模式特色与一键切换」** 卡片，一眼看清每种模式特色，点哪张切哪张。
 2. **智能调度看板**：
    - 顶部常驻**当前模式特色提示条**，点击 **「自定义工作流」** 展开免写 JSON 的可视化工序配置器；
-   - **「执行顺序流程图（从左到右按批次推进）」**：白话展示「第 1 批（同时做）→ 第 2 批（等前一批做完）」，标清每步是 `GPT` 还是 `Gemini` 以及 ⭐ 核心主线；
+   - **「执行顺序流程图（从左到右按批次推进）」**：白话展示「第 1 批（同时做）→ 第 2 批（等前一批做完）」，标清每步是 `GPT` 还是 `Gemini` 以及 ⭐ 核心主线；窄侧边栏下标题自动完整换行，**点击任意节点即可原地展开**完整任务说明、前置依赖、产物预览与验收状态，支持顶栏一键「展开全部 / 收起全部」；
    - 一键 **「智能调度本波次」** 发车、**「验收并自愈」**、人工拍板（通过 / 打回），所有任务产出物均可直接点 **👁️ 预览**。
 3. **GPT 编队（含 Swarm 联合状态 + Codex 详细追踪）**：
    - **运行中 / 待审批线程永远置顶**，最新线程在最上方，已完成旧线程自动折叠长输出；
@@ -214,10 +219,9 @@ flowchart TB
    - 左栏 **「项目文件与必读资料」**：展示 **项目内容一览**（代码/文档/数据文件统计）与 **📦 近期产出文件一键预览条**；文件树中任意文件可一键 **预览** 或 **⭐ 设为必读**（设为必读后 Gemini 与 GPT 每次干活都会优先阅读）；
    - 右栏 **「团队共享备忘录」**：用白话分类（`📌 已定方案` / `⚠️ 踩过的坑` / `📊 数据口径` / `📏 约定规则`）记录两个 AI 共同遵守的结论，支持全文检索、置顶与自动同步 `memory.md`。
 
-### 6.2 如何在同一个文件夹里彻底隔离不同任务（如「提案大赛 PPT」vs「实证研究」）？
-- 点击工作台左上角项目下拉框旁的 **`+ 新建项目`**；
-- 输入独立名称（例如 `提案大赛 PPT`），路径可直接沿用当前文件夹或填新文件夹，保持 **「独立账本」** 开启，点 **「创建并切换」**；
-- 系统会自动在 `.duo-team/projects/<id>/` 建立独立数据库与备忘录——任务看板、GPT 线程、全体广播与共享备忘完全隔离，绝不串台！
+### 6.2 同目录智能复用与跨主题隔离（如「提案大赛 PPT」vs「实证研究」）
+- **同一项目的不同协作阶段（默认复用不丢记忆）**：在同一工作目录内直接协作或调用 `team_project_init`，系统会自动复用该目录已有的项目账本与共享记忆，绝不会因阶段名微调而误拆成新项目。
+- **同目录下彻底隔离完全无关的新主题**：点击工作台左上角项目下拉框旁的 **`+ 新建项目`**，输入独立名称（例如 `提案大赛 PPT`），勾选 **「独立账本（与同目录现有项目彻底隔离）」**（或 API 显式传入 `forceNew: true`），点 **「创建并切换」**；系统会在 `.duo-team/projects/<id>/` 建立独立数据库与备忘录——任务看板、GPT 线程、全体广播与共享备忘 100% 隔离，绝不串台！
 
 ### 6.3 如何零基础配置「自定义工作流」？
 1. 在看板页点工具栏的 **「自定义工作流」**（或在模型页点击「自定义工作流」卡片）；
@@ -353,11 +357,19 @@ flowchart TB
 
 ```text
 duo-team/
-├── plugin.json                         # Antigravity 插件清单（v0.6.0）
+├── plugin.json                         # Antigravity 插件清单（v0.7.0）
 ├── mcp_config.json                     # 跨平台 MCP Server 启动配置
 ├── bin/duo-team-server                 # 智能 Node >= 22.5 探测器与入口
 ├── install.sh                          # 一键构建并软链挂载到 Antigravity
-├── rules/AGENTS.md                     # 常驻铁律（中文优先、严格跨项目隔离、文件所有权）
+├── docs/
+│   └── case-study-dogfooding.md        # 用 Duo-Team 开发 v0.7.0 的真实全流程实录
+├── benchmarks/
+│   ├── README.md                       # 公开四领域 Benchmark 复现指南
+│   ├── RESULTS.md                      # 12 场真实隔离对决 + 5,000-LOC 实测成绩单
+│   ├── evaluate.mjs                    # 零 LLM 裁判偏差的确定性自动评分器
+│   ├── generate-fixtures.mjs           # 固定种子数据与任务夹具生成器
+│   └── tasks/01..04                    # 科研 / 工程并发 / 数据→PPT / 五文件对抗审计任务
+├── rules/AGENTS.md                     # 常驻铁律（中文优先、智能同目录复用、显式跨主题隔离）
 ├── skills/
 │   ├── duo-orchestrate/SKILL.md        # 6 大模式、智能调度与多开编队总控 Skill
 │   ├── duo-swarm/SKILL.md              # Antigravity /swarm × Duo-Team 混合蜂群 Skill
@@ -365,20 +377,20 @@ duo-team/
 │   └── duo-dev/SKILL.md                # 架构评审、Git Worktree 并行开发与 CR Skill
 ├── agents/independent-reviewer.md      # 无锚定偏见的 Gemini 独立审稿/双盲/辩论子代理
 ├── server/src/
-│   ├── index.ts                        # MCP Server（35 个工具 + 原子调度 + 增量同步 + 严格项目隔离）
-│   ├── codex/client.ts                 # 官方 codex app-server 多路复用桥 & 冷热轨迹追踪 & 事件唤醒
+│   ├── index.ts                        # MCP Server（35 工具 + 原子调度 + 冷启对账 + 429 熔断 + 审批看门狗）
+│   ├── codex/client.ts                 # 官方 codex app-server 多路复用桥 & 冷热轨迹 & 崩溃回收
 │   ├── codex/updater.ts                # 无锁版本检测与带超时保护的异步 CLI 升级器
 │   ├── ledger/verify-guard.ts          # VerifyGuard 命令风险分级、环境变量剥离与 Seatbelt 沙箱
 │   ├── ledger/worktree.ts              # Git Worktree 审查、统一 Diff 与冲突自动回滚合并引擎
 │   ├── ledger/store.ts                 # node:sqlite WAL 账本、原子认领、租约锁、FTS5 与科研实验台账
 │   ├── ledger/preview.ts               # 多格式安全预览引擎（图片/PPTX/DOCX/PDF/LaTeX/表格）
 │   ├── ledger/workspace.ts             # 项目树、结构地图、Git 与工具链探测
-│   ├── scheduler/engine.ts             # DAG 拓扑分批、关键路径、看门狗与自愈引擎
+│   ├── scheduler/engine.ts             # DAG 拓扑分批、关键路径、返工上限拦截、看门狗与自愈引擎
 │   ├── scheduler/subscriptions.ts      # Google × ChatGPT 全档位订阅适配与双窗口配额解析
 │   ├── swarm/bridge.ts                 # Swarm 严格边界 plan.json 同步、目录重叠锁检测与摘要生成
-│   └── tests/                          # 17 项安全、并发压测与全链路 E2E 自动化测试
+│   └── tests/                          # 27 项自动化测试（含 8 大类故障注入、双线程并发压测与 E2E）
 └── ui/src/
-    ├── App.tsx                         # React 19 MCP App 嵌入式工作台
+    ├── App.tsx                         # React 19 MCP App 嵌入式工作台（可点击展开 DAG 卡片）
     ├── components/ArtifactPreviewModal.tsx # 内置多格式文件预览弹窗
     └── styles.css                      # 非线性弹簧动效与高对比度双引擎设计系统
 ```
@@ -388,7 +400,7 @@ duo-team/
 ```bash
 npm run typecheck   # Server + UI 全量类型检查
 npm run build       # 编译 Server + Vite 单文件工作台 HTML
-npm test            # 运行全部 17 项自动化测试（含 VerifyGuard 安全、5 路并发原子认领压测、租约锁、事件驱动唤醒、科研台账与真实 Git Worktree 合并）
+npm test            # 运行全部 27 项自动化测试（含 8 大类 Chaos 故障注入、SIGKILL 崩溃恢复、MCP 冷启对账、429 熔断、双线程 SQLite 压测、VerifyGuard 沙箱与真实 Git Worktree 合并）
 ```
 
 ### 10.3 安全与隐私保证
@@ -404,8 +416,9 @@ npm test            # 运行全部 17 项自动化测试（含 VerifyGuard 安�
 ### 演进路线图（Roadmap）
 - [x] **v0.1 ~ v0.4**：官方 `codex app-server` 多路复用桥 + 内嵌 MCP App 工作台 + 智能 DAG 调度与自愈 + SQLite FTS5 备忘 + 全档位双订阅适配 + 可视化自定义工作流
 - [x] **v0.5**：Antigravity `/swarm` × Duo-Team 混合蜂群通信桥 + Codex 级详细思考/执行轨迹 + 多格式内置安全预览器（图片/PPTX/DOCX/PDF/LaTeX/CSV/XLSX）+ 严格跨项目隔离
-- [x] **v0.6（当前版本）**：**VerifyGuard 沙箱验收与白名单审批** + **SQLite 原子任务认领（5 路并发零重派）** + **规范路径/目录重叠/TTL 租约文件锁** + **事件驱动 GPT→Swarm 响应式唤醒** + **AI 科研实验与参考文献核验台账** + **Git Worktree 一键 Diff 审查与冲突自动回滚合并向导**
-- [ ] **v0.7（规划中）**：跨重启崩溃恢复与断点续跑、公开的多模型协作效果 Benchmark 评测集
+- [x] **v0.6**：VerifyGuard 沙箱验收与白名单审批 + SQLite 原子任务认领 + 规范路径/目录重叠/TTL 租约文件锁 + 事件驱动 GPT→Swarm 唤醒 + AI 科研实验与参考文献核验台账 + Git Worktree Diff 审查与冲突自动回滚合并向导
+- [x] **v0.7（当前版本）**：**崩溃恢复与冷启对账内核** + **429/0% 额度即时熔断器与审批超时看门狗** + **8 大类 Chaos 故障注入套件（27/27 全绿）** + **[真实 Dogfooding 全流程实录](./docs/case-study-dogfooding.md)** + **[四领域公开可复现 Benchmark 实测报告](./benchmarks/RESULTS.md)** + 窄屏可点击展开 DAG 与同目录默认复用记忆
+- [ ] **v0.8（规划中）**：跨平台 Linux/Windows 验证沙箱完善、全双工事件驱动 Swarm 协议与自动化科研参考文献 DOI 在线核验
 
 ---
 

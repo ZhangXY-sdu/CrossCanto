@@ -1,0 +1,17 @@
+region,quarter,revenue_m,active_users,churn_pct,nps
+Region_A,Q1,0.9,12000,2.8,52
+Region_A,Q2,1,13400,2.7,54
+Region_A,Q3,1.1,14800,2.6,56
+Region_A,Q4,1.25,16500,2.5,58
+Region_B,Q1,0.7,9100,3.4,47
+Region_B,Q2,0.75,9800,3.3,48
+Region_B,Q3,0.8,10500,3.2,49
+Region_B,Q4,0.9,11400,3.1,51
+Region_C,Q1,0.85,11000,3.9,44
+Region_C,Q2,0.95,12100,4.1,43
+Region_C,Q3,1,12600,4.5,41
+Region_C,Q4,0.775,10200,11.4,29
+Region_D,Q1,0.6,7400,4.2,46
+Region_D,Q2,0.65,8100,4,48
+Region_D,Q3,0.7,8800,3.9,49
+Region_D,Q4,0.725,9200,4.8,45
