@@ -14,11 +14,11 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-0.7.0-4f46e5?style=flat-square" alt="Version" />
+  <img src="https://img.shields.io/badge/Version-0.7.1-4f46e5?style=flat-square" alt="Version" />
   <img src="https://img.shields.io/badge/Extra%20API%20Cost-%240-10b981?style=flat-square" alt="Zero Extra API Cost" />
-  <img src="https://img.shields.io/badge/Tests-27%20Passing%20(8--Class%20Chaos)-10b981?style=flat-square" alt="27 Tests Passing" />
+  <img src="https://img.shields.io/badge/Tests-28%20Passing%20(8--Class%20Chaos)-10b981?style=flat-square" alt="28 Tests Passing" />
   <img src="https://img.shields.io/badge/Multi--Agent-Gemini%20Swarm%20%C3%97%20GPT%20Codex-6366f1?style=flat-square" alt="Hybrid Swarm" />
-  <img src="https://img.shields.io/badge/MCP%20Tools-35%20Ready-0ea5e9?style=flat-square" alt="35 MCP Tools" />
+  <img src="https://img.shields.io/badge/MCP%20Tools-36%20Ready-0ea5e9?style=flat-square" alt="36 MCP Tools" />
   <img src="https://img.shields.io/badge/Node-%3E%3D22.5%20(node%3Asqlite)-339933?style=flat-square" alt="Node 22.5+" />
   <img src="https://img.shields.io/badge/License-MIT-f59e0b?style=flat-square" alt="MIT License" />
 </p>
@@ -83,7 +83,10 @@ cd duo-team
 - **$0 额外 API 费用 · 官方协议直连**：Antigravity 保持交互式宿主，`codex app-server --listen stdio://` 强制剥离 `OPENAI_API_KEY` / `CODEX_API_KEY`，100% 复用已有 Google AI + ChatGPT 个人或团队订阅，合规零封号风险。
 - **真正 Multi-Gemini × Multi-GPT 混合蜂群（Swarm Bridge）**：无缝打通 Antigravity 原生 `/swarm` 与 Duo-Team 多 GPT 编队，提供跨模型原子文件锁、事件驱动双向接力与 `Screenshot:` 视觉回报。
 - **Codex 级详细思考追踪 & 多格式产出物内置安全预览器**：完整可视化展示 GPT 的 `💭 思考`、`⚡ 命令输出`、`✏️ 文件 Diff`、`🖼️ 正在查看的图片（imageView）` 与 `🎨 生成图片`；内置预览 **PPT（`.pptx` 逐页幻灯片）**、**Word（`.docx`）**、**PDF（逐页高清图）**、**LaTeX（`.tex` 大纲+插图+编译 PDF）**、**图片**与 **CSV/XLSX**。
-- **智能同目录复用 + 按需跨主题隔离 + 窄屏可点击展开 DAG**：同一目录不同协作阶段默认复用既有项目与完整记忆（绝不误拆丢记忆），仅在勾选「独立账本」或传 `forceNew: true` 时在同目录创建隔离账本（`.duo-team/projects/<id>/`）；DAG 节点支持自然换行、点击原地展开完整详情与顶栏一键展开/收起全部。
+- **智能同目录复用 + 项目管理中心（删除 / 重命名 / 无损合并）+ Swarm 风格交互式关系图（v0.7.1）**：
+  - **🕸️ 关系图与信息流回放（「关系图」页签）**：复刻并增强 Swarm 交互式关系图——支持时间轴播放/步进/倍速（`0.5×~4×`）/均匀与真实间隔/实时追踪、「蜂巢」拓扑与「提及」通信双视图、隐藏非活跃节点、展开 `@all` 广播虚线、按交互次数动态加粗弧线与流动光点动画、节点拖拽与点击查看明细、一键导出高清 PNG/SVG；
+  - **⚙️ 项目管理中心（`team_project_manage` + 顶栏「⚙️ 管理」）**：查看全部项目任务/消息/记忆/运行统计、重命名、安全删除项目与 `.duo-team` 账本（绝不触碰业务代码，且保护运行中线程与同目录兄弟项目），以及**事务级无损合并两个项目**（自动重映射冲突任务 ID 并重写依赖、去重记忆并同步 FTS5、热迁移活跃线程）。
+  - **窄屏可点击展开 DAG**：同一目录默认复用既有项目与记忆；DAG 节点自然换行，点击原地展开完整详情。
 
 ---
 
@@ -313,6 +316,7 @@ flowchart TB
 | 工具名 | 作用说明 |
 | :--- | :--- |
 | `team_project_init` | 原地初始化或强制新建（`forceNew: true`）完全隔离的项目账本（支持同目录多独立项目） |
+| `team_project_manage` | **项目管理中心**（`list / rename / delete / merge`）：汇总统计、重命名、安全删除（不伤业务代码）与事务级无损合并两个项目（防任务 ID 冲突 + 去重记忆 + 热迁移线程） |
 | `team_board_read` | 读取项目全貌（任务 DAG、最新消息、持久化运行记录、Swarm 状态与共享记忆） |
 | `team_task_upsert` | 创建或更新任务节点（负责人、复核人、前置依赖、验收标准、验证命令、产物列表） |
 | `team_message_post` | 在协作流发布结构化记录（`plan / challenge / proposal / review / rework / rebuttal / verdict / human_note / system`） |
@@ -388,9 +392,11 @@ duo-team/
 │   ├── scheduler/engine.ts             # DAG 拓扑分批、关键路径、返工上限拦截、看门狗与自愈引擎
 │   ├── scheduler/subscriptions.ts      # Google × ChatGPT 全档位订阅适配与双窗口配额解析
 │   ├── swarm/bridge.ts                 # Swarm 严格边界 plan.json 同步、目录重叠锁检测与摘要生成
-│   └── tests/                          # 27 项自动化测试（含 8 大类故障注入、双线程并发压测与 E2E）
+│   └── tests/                          # 28 项自动化测试（含 8 大类故障注入、项目管理合并、双线程压测与 E2E）
 └── ui/src/
-    ├── App.tsx                         # React 19 MCP App 嵌入式工作台（可点击展开 DAG 卡片）
+    ├── App.tsx                         # React 19 MCP App 嵌入式工作台（6 大页签 + 可点击展开 DAG）
+    ├── components/SwarmFlowGraph.tsx   # Swarm 风格交互式关系图与时间轴信息流回放（导出 PNG/SVG）
+    ├── components/ProjectManagerModal.tsx # 项目管理中心弹窗（重命名 / 安全删除 / 无损合并）
     ├── components/ArtifactPreviewModal.tsx # 内置多格式文件预览弹窗
     └── styles.css                      # 非线性弹簧动效与高对比度双引擎设计系统
 ```
@@ -400,7 +406,7 @@ duo-team/
 ```bash
 npm run typecheck   # Server + UI 全量类型检查
 npm run build       # 编译 Server + Vite 单文件工作台 HTML
-npm test            # 运行全部 27 项自动化测试（含 8 大类 Chaos 故障注入、SIGKILL 崩溃恢复、MCP 冷启对账、429 熔断、双线程 SQLite 压测、VerifyGuard 沙箱与真实 Git Worktree 合并）
+npm test            # 运行全部 28 项自动化测试（含 8 大类 Chaos 故障注入、项目删除与无损合并、SIGKILL 崩溃恢复、MCP 冷启对账、429 熔断、双线程 SQLite 压测与真实 Git Worktree 合并）
 ```
 
 ### 10.3 安全与隐私保证

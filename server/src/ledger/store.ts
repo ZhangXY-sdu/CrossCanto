@@ -124,6 +124,50 @@ export interface ProjectRecord {
   updatedAt: string;
 }
 
+export interface ProjectSummaryRecord extends ProjectRecord {
+  taskCount: number;
+  doneTaskCount: number;
+  messageCount: number;
+  memoryCount: number;
+  runCount: number;
+  experimentCount: number;
+  isIsolated: boolean;
+  storagePath: string;
+  rootExists: boolean;
+}
+
+export interface DeleteProjectResult {
+  deleted: boolean;
+  projectId: string;
+  projectName: string;
+  purgedFiles: boolean;
+  purgedPath: string | null;
+  remainingProjects: number;
+}
+
+export interface MergeProjectsResult {
+  sourceProjectId: string;
+  sourceProjectName: string;
+  targetProjectId: string;
+  targetProjectName: string;
+  merged: {
+    tasks: number;
+    remappedTaskIds: Record<string, string>;
+    messages: number;
+    memoryItems: number;
+    runs: number;
+    pinnedFiles: number;
+    experiments: number;
+    swarmMembers: number;
+    swarmRelays: number;
+    approvedCommands: number;
+    workflows: number;
+    memoryDocAppended: boolean;
+  };
+  sourceDeleted: boolean;
+  sourcePurgedPath: string | null;
+}
+
 export interface VerificationResult {
   passed: boolean;
   checkedAt: string;
@@ -759,6 +803,503 @@ export class TeamLedger {
     return next;
   }
 
+  public listProjectSummaries(): ProjectSummaryRecord[] {
+    const projects = this.listProjects();
+    return projects.map((project) => {
+      const storagePath = this.teamDir(project);
+      const rootExists = fs.existsSync(project.rootPath);
+      let taskCount = 0;
+      let doneTaskCount = 0;
+      let messageCount = 0;
+      let memoryCount = 0;
+      let runCount = 0;
+      let experimentCount = 0;
+      const dbFile = path.join(storagePath, "ledger.sqlite");
+      if (rootExists && fs.existsSync(dbFile)) {
+        try {
+          const db = this.getProjectDb(project);
+          taskCount = Number((db.prepare("SELECT COUNT(*) AS c FROM tasks").get() as { c: number } | undefined)?.c ?? 0);
+          doneTaskCount = Number(
+            (db.prepare("SELECT COUNT(*) AS c FROM tasks WHERE status = 'done'").get() as { c: number } | undefined)?.c ?? 0
+          );
+          messageCount = Number((db.prepare("SELECT COUNT(*) AS c FROM messages").get() as { c: number } | undefined)?.c ?? 0);
+          memoryCount = Number((db.prepare("SELECT COUNT(*) AS c FROM memory_items").get() as { c: number } | undefined)?.c ?? 0);
+          runCount = Number((db.prepare("SELECT COUNT(*) AS c FROM runs").get() as { c: number } | undefined)?.c ?? 0);
+          experimentCount = Number(
+            (db.prepare("SELECT COUNT(*) AS c FROM experiments").get() as { c: number } | undefined)?.c ?? 0
+          );
+        } catch {
+          // Gracefully return zero counts if ledger file is unreadable
+        }
+      }
+      return {
+        ...project,
+        taskCount,
+        doneTaskCount,
+        messageCount,
+        memoryCount,
+        runCount,
+        experimentCount,
+        isIsolated: Boolean(project.storageDir),
+        storagePath,
+        rootExists,
+      };
+    });
+  }
+
+  public renameProject(projectId: string, newName: string): ProjectRecord {
+    const trimmed = newName.trim();
+    if (!trimmed) throw new Error("新项目名称不能为空");
+    const updated = this.updateProject(projectId, { name: trimmed });
+    this.touchProject(updated.id);
+    return updated;
+  }
+
+  public deleteProject(projectId: string, opts?: { purgeFiles?: boolean }): DeleteProjectResult {
+    const project = this.getProject(projectId);
+    if (!project) throw new Error(`项目不存在: ${projectId}`);
+
+    const dir = path.resolve(this.teamDir(project));
+    const cached = this.projectDbs.get(project.id);
+    if (cached) {
+      try {
+        cached.close();
+      } catch {
+        // ignore close error
+      }
+      this.projectDbs.delete(project.id);
+    }
+    this.revisions.delete(project.id);
+
+    this.registryDb.prepare("DELETE FROM projects WHERE id = ?").run(project.id);
+    const remaining = this.listProjects();
+
+    let purgedFiles = false;
+    let purgedPath: string | null = null;
+    if (opts?.purgeFiles && fs.existsSync(dir)) {
+      const stillShared = remaining.some((p) => path.resolve(this.teamDir(p)) === dir);
+      if (!stillShared) {
+        const rootResolved = path.resolve(project.rootPath);
+        const primaryDotTeam = path.resolve(rootResolved, ".duo-team");
+        const isolatedBase = path.resolve(primaryDotTeam, "projects");
+        if (project.storageDir) {
+          const rel = path.relative(isolatedBase, dir);
+          if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+            fs.rmSync(dir, { recursive: true, force: true });
+            purgedFiles = true;
+            purgedPath = dir;
+          }
+        } else if (dir === primaryDotTeam) {
+          const hasSiblingIsolated =
+            remaining.some((p) => path.resolve(p.rootPath) === rootResolved && Boolean(p.storageDir)) ||
+            (fs.existsSync(isolatedBase) && fs.readdirSync(isolatedBase).length > 0);
+          if (hasSiblingIsolated) {
+            for (const fname of ["ledger.sqlite", "ledger.sqlite-wal", "ledger.sqlite-shm", "memory.md"]) {
+              const targetFile = path.join(dir, fname);
+              if (fs.existsSync(targetFile)) fs.rmSync(targetFile, { force: true });
+            }
+            purgedFiles = true;
+            purgedPath = path.join(dir, "ledger.sqlite");
+          } else {
+            fs.rmSync(dir, { recursive: true, force: true });
+            purgedFiles = true;
+            purgedPath = dir;
+          }
+        }
+      }
+    }
+
+    return {
+      deleted: true,
+      projectId: project.id,
+      projectName: project.name,
+      purgedFiles,
+      purgedPath,
+      remainingProjects: remaining.length,
+    };
+  }
+
+  public mergeProjects(
+    sourceProjectId: string,
+    targetProjectId: string,
+    opts?: { deleteSource?: boolean; purgeSourceFiles?: boolean }
+  ): MergeProjectsResult {
+    const source = this.getProject(sourceProjectId);
+    if (!source) throw new Error(`源项目不存在: ${sourceProjectId}`);
+    const target = this.getProject(targetProjectId);
+    if (!target) throw new Error(`目标项目不存在: ${targetProjectId}`);
+    if (source.id === target.id) throw new Error("源项目与目标项目不能相同");
+
+    const sourceDir = path.resolve(this.teamDir(source));
+    const targetDir = path.resolve(this.teamDir(target));
+    if (sourceDir === targetDir) {
+      throw new Error("源项目与目标项目指向同一存储目录，无法合并");
+    }
+
+    const sourceDb = this.getProjectDb(source);
+    const targetDb = this.getProjectDb(target);
+
+    const srcTasks = sourceDb.prepare("SELECT * FROM tasks ORDER BY created_at ASC").all() as Record<string, unknown>[];
+    const srcMessages = sourceDb.prepare("SELECT * FROM messages ORDER BY created_at ASC").all() as Record<string, unknown>[];
+    const srcMemory = sourceDb.prepare("SELECT * FROM memory_items ORDER BY created_at ASC").all() as Record<string, unknown>[];
+    const srcRuns = sourceDb.prepare("SELECT * FROM runs ORDER BY updated_at ASC").all() as Record<string, unknown>[];
+    const srcPinned = sourceDb.prepare("SELECT * FROM pinned_files").all() as Record<string, unknown>[];
+    const srcSwarmMembers = sourceDb.prepare("SELECT * FROM swarm_members").all() as Record<string, unknown>[];
+    const srcSwarmRelays = sourceDb.prepare("SELECT * FROM swarm_relays ORDER BY created_at ASC").all() as Record<string, unknown>[];
+    const srcApproved = sourceDb.prepare("SELECT * FROM approved_verify_commands").all() as Record<string, unknown>[];
+    const srcExperiments = sourceDb.prepare("SELECT * FROM experiments ORDER BY created_at ASC").all() as Record<string, unknown>[];
+
+    const remappedTaskIds: Record<string, string> = {};
+    let mergedTasks = 0;
+    let mergedMessages = 0;
+    let mergedMemory = 0;
+    let mergedRuns = 0;
+    let mergedPinned = 0;
+    let mergedExperiments = 0;
+    let mergedSwarmMembers = 0;
+    let mergedSwarmRelays = 0;
+    let mergedApproved = 0;
+
+    withTransaction(targetDb, () => {
+      // 1. Tasks (allocate collision-free IDs first so depends_on and downstream refs stay consistent)
+      const existingTaskIds = new Set(
+        (targetDb.prepare("SELECT id FROM tasks").all() as Array<{ id: string }>).map((r) => String(r.id))
+      );
+      for (const t of srcTasks) {
+        const oldId = String(t.id);
+        let newId = oldId;
+        if (existingTaskIds.has(newId)) {
+          let seq = 2;
+          while (existingTaskIds.has(`${oldId}-m${seq}`)) seq += 1;
+          newId = `${oldId}-m${seq}`;
+          remappedTaskIds[oldId] = newId;
+        }
+        existingTaskIds.add(newId);
+      }
+
+      const insertTaskStmt = targetDb.prepare(
+        `INSERT INTO tasks
+         (id, title, description, owner, reviewer, depends_on, status, acceptance_criteria, verify_command, rework_count, max_reworks, codex_thread_id, worktree_path, artifacts, last_verify_json, claim_token, claimed_by, lease_expires_at, version, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      for (const t of srcTasks) {
+        const oldId = String(t.id);
+        const newId = remappedTaskIds[oldId] ?? oldId;
+        const deps = safeJsonParse<string[]>(t.depends_on, []).map((d) => remappedTaskIds[d] ?? d);
+        const status = String(t.status ?? "todo");
+        insertTaskStmt.run(
+          newId,
+          String(t.title ?? ""),
+          String(t.description ?? ""),
+          String(t.owner ?? "codex"),
+          String(t.reviewer ?? "gemini"),
+          JSON.stringify(deps),
+          status,
+          String(t.acceptance_criteria ?? ""),
+          t.verify_command != null ? String(t.verify_command) : null,
+          Number(t.rework_count ?? 0),
+          Number(t.max_reworks ?? 3),
+          t.codex_thread_id != null ? String(t.codex_thread_id) : null,
+          t.worktree_path != null ? String(t.worktree_path) : null,
+          typeof t.artifacts === "string" ? t.artifacts : "[]",
+          t.last_verify_json != null ? String(t.last_verify_json) : null,
+          status === "running" && t.claim_token != null ? String(t.claim_token) : null,
+          status === "running" && t.claimed_by != null ? String(t.claimed_by) : null,
+          status === "running" && t.lease_expires_at != null ? String(t.lease_expires_at) : null,
+          Number(t.version ?? 1),
+          String(t.created_at ?? nowIso()),
+          String(t.updated_at ?? nowIso())
+        );
+        mergedTasks += 1;
+      }
+
+      // 2. Messages (preserve chronological order, remap task_id, avoid ID collisions)
+      const existingMsgIds = new Set(
+        (targetDb.prepare("SELECT id FROM messages").all() as Array<{ id: string }>).map((r) => String(r.id))
+      );
+      const insertMsgStmt = targetDb.prepare(
+        `INSERT INTO messages (id, task_id, from_agent, to_agent, kind, round, side, content, refs, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      for (const m of srcMessages) {
+        let msgId = String(m.id);
+        if (existingMsgIds.has(msgId)) {
+          msgId = `M-${randomUUID().slice(0, 8)}`;
+        }
+        existingMsgIds.add(msgId);
+        const rawTaskId = m.task_id != null ? String(m.task_id) : null;
+        const mappedTaskId = rawTaskId ? (remappedTaskIds[rawTaskId] ?? rawTaskId) : null;
+        insertMsgStmt.run(
+          msgId,
+          mappedTaskId,
+          String(m.from_agent ?? "Team"),
+          String(m.to_agent ?? "All"),
+          String(m.kind ?? "system"),
+          Number(m.round ?? 1),
+          m.side != null ? String(m.side) : null,
+          String(m.content ?? ""),
+          typeof m.refs === "string" ? m.refs : "[]",
+          String(m.created_at ?? nowIso())
+        );
+        mergedMessages += 1;
+      }
+
+      // 3. Memory items (dedupe by category + normalized title + content, sync FTS5)
+      const existingMemRows = targetDb
+        .prepare("SELECT id, category, title, content FROM memory_items")
+        .all() as Array<{ id: string; category: string; title: string; content: string }>;
+      const existingMemIds = new Set(existingMemRows.map((r) => String(r.id)));
+      const existingMemSig = new Set(
+        existingMemRows.map(
+          (r) => `${String(r.category)}::${String(r.title).trim().toLowerCase()}::${String(r.content).trim().toLowerCase()}`
+        )
+      );
+      const insertMemStmt = targetDb.prepare(
+        `INSERT INTO memory_items (id, category, title, content, tags, pinned, source_agent, refs, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      for (const item of srcMemory) {
+        const sig = `${String(item.category)}::${String(item.title).trim().toLowerCase()}::${String(item.content).trim().toLowerCase()}`;
+        if (existingMemSig.has(sig)) continue;
+        let memId = String(item.id);
+        if (existingMemIds.has(memId)) {
+          memId = `MEM-${randomUUID().slice(0, 6).toUpperCase()}`;
+        }
+        existingMemIds.add(memId);
+        existingMemSig.add(sig);
+        const tags = safeJsonParse<string[]>(item.tags, []);
+        insertMemStmt.run(
+          memId,
+          String(item.category ?? "decision"),
+          String(item.title ?? ""),
+          String(item.content ?? ""),
+          typeof item.tags === "string" ? item.tags : "[]",
+          Number(item.pinned ?? 0),
+          String(item.source_agent ?? "Team"),
+          typeof item.refs === "string" ? item.refs : "[]",
+          String(item.created_at ?? nowIso()),
+          String(item.updated_at ?? nowIso())
+        );
+        try {
+          targetDb.prepare("INSERT INTO memory_fts (id, title, content, tags) VALUES (?, ?, ?, ?)").run(
+            memId,
+            String(item.title ?? ""),
+            String(item.content ?? ""),
+            tags.join(" ")
+          );
+        } catch {
+          // ignore if FTS unavailable
+        }
+        mergedMemory += 1;
+      }
+
+      // 4. Runs (dedupe by thread_id, remap task_id)
+      const insertRunStmt = targetDb.prepare(
+        `INSERT INTO runs (thread_id, task_id, role, model, effort, cwd, status, last_summary, final_output, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(thread_id) DO UPDATE SET
+           task_id = COALESCE(excluded.task_id, runs.task_id),
+           status = CASE WHEN excluded.updated_at > runs.updated_at THEN excluded.status ELSE runs.status END,
+           last_summary = CASE WHEN excluded.updated_at > runs.updated_at THEN excluded.last_summary ELSE runs.last_summary END,
+           final_output = CASE WHEN excluded.updated_at > runs.updated_at THEN excluded.final_output ELSE runs.final_output END,
+           updated_at = CASE WHEN excluded.updated_at > runs.updated_at THEN excluded.updated_at ELSE runs.updated_at END`
+      );
+      for (const r of srcRuns) {
+        const rawTid = r.task_id != null ? String(r.task_id) : null;
+        const mappedTid = rawTid ? (remappedTaskIds[rawTid] ?? rawTid) : null;
+        insertRunStmt.run(
+          String(r.thread_id),
+          mappedTid,
+          String(r.role ?? "Agent"),
+          r.model != null ? String(r.model) : null,
+          r.effort != null ? String(r.effort) : null,
+          String(r.cwd ?? target.rootPath),
+          String(r.status ?? "completed"),
+          String(r.last_summary ?? ""),
+          String(r.final_output ?? ""),
+          String(r.updated_at ?? nowIso())
+        );
+        mergedRuns += 1;
+      }
+
+      // 5. Pinned files
+      const insertPinStmt = targetDb.prepare(
+        "INSERT OR IGNORE INTO pinned_files (rel_path, note, pinned_at) VALUES (?, ?, ?)"
+      );
+      for (const f of srcPinned) {
+        const res = insertPinStmt.run(String(f.rel_path), String(f.note ?? ""), String(f.pinned_at ?? nowIso()));
+        if (Number(res.changes ?? 0) > 0) mergedPinned += 1;
+      }
+
+      // 6. Approved verify commands
+      const insertApproveStmt = targetDb.prepare(
+        "INSERT OR IGNORE INTO approved_verify_commands (command, approved_at) VALUES (?, ?)"
+      );
+      for (const cmd of srcApproved) {
+        const res = insertApproveStmt.run(String(cmd.command), String(cmd.approved_at ?? nowIso()));
+        if (Number(res.changes ?? 0) > 0) mergedApproved += 1;
+      }
+
+      // 7. Experiments
+      const existingExpIds = new Set(
+        (targetDb.prepare("SELECT id FROM experiments").all() as Array<{ id: string }>).map((r) => String(r.id))
+      );
+      const insertExpStmt = targetDb.prepare(
+        `INSERT INTO experiments (id, title, hypothesis, method, dataset, sample_size, script_path, command, metrics_json, verdict, citations_json, artifacts_json, notes, recorded_by, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      for (const e of srcExperiments) {
+        let expId = String(e.id);
+        if (existingExpIds.has(expId)) {
+          expId = `EXP-${randomUUID().slice(0, 6).toUpperCase()}`;
+        }
+        existingExpIds.add(expId);
+        insertExpStmt.run(
+          expId,
+          String(e.title ?? ""),
+          String(e.hypothesis ?? ""),
+          String(e.method ?? ""),
+          String(e.dataset ?? ""),
+          String(e.sample_size ?? ""),
+          String(e.script_path ?? ""),
+          String(e.command ?? ""),
+          typeof e.metrics_json === "string" ? e.metrics_json : "{}",
+          String(e.verdict ?? "inconclusive"),
+          typeof e.citations_json === "string" ? e.citations_json : "[]",
+          typeof e.artifacts_json === "string" ? e.artifacts_json : "[]",
+          String(e.notes ?? ""),
+          String(e.recorded_by ?? "Team"),
+          String(e.created_at ?? nowIso()),
+          String(e.updated_at ?? nowIso())
+        );
+        mergedExperiments += 1;
+      }
+
+      // 8. Swarm members & relays
+      const insertMemberStmt = targetDb.prepare(
+        `INSERT OR IGNORE INTO swarm_members (name, engine, role, model, workspace_mode, status, focus, owned_paths, thread_id, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      for (const m of srcSwarmMembers) {
+        const res = insertMemberStmt.run(
+          String(m.name),
+          String(m.engine ?? "gemini"),
+          String(m.role ?? ""),
+          String(m.model ?? ""),
+          String(m.workspace_mode ?? "inherit"),
+          String(m.status ?? "waiting"),
+          String(m.focus ?? ""),
+          typeof m.owned_paths === "string" ? m.owned_paths : "[]",
+          m.thread_id != null ? String(m.thread_id) : null,
+          String(m.updated_at ?? nowIso())
+        );
+        if (Number(res.changes ?? 0) > 0) mergedSwarmMembers += 1;
+      }
+
+      const insertRelayStmt = targetDb.prepare(
+        `INSERT OR IGNORE INTO swarm_relays (id, direction, from_member, to_target, summary, artifacts, thread_id, read_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      for (const rel of srcSwarmRelays) {
+        const res = insertRelayStmt.run(
+          String(rel.id),
+          String(rel.direction),
+          String(rel.from_member),
+          String(rel.to_target),
+          String(rel.summary),
+          typeof rel.artifacts === "string" ? rel.artifacts : "[]",
+          rel.thread_id != null ? String(rel.thread_id) : null,
+          rel.read_at != null ? String(rel.read_at) : null,
+          String(rel.created_at ?? nowIso())
+        );
+        if (Number(res.changes ?? 0) > 0) mergedSwarmRelays += 1;
+      }
+    });
+
+    // 9. Copy custom workflow presets that do not exist yet in target
+    let mergedWorkflows = 0;
+    const srcWfDir = path.join(sourceDir, "workflows");
+    const tgtWfDir = path.join(targetDir, "workflows");
+    if (fs.existsSync(srcWfDir)) {
+      fs.mkdirSync(tgtWfDir, { recursive: true });
+      for (const file of fs.readdirSync(srcWfDir)) {
+        if (!file.endsWith(".json")) continue;
+        const dstFile = path.join(tgtWfDir, file);
+        if (!fs.existsSync(dstFile)) {
+          fs.copyFileSync(path.join(srcWfDir, file), dstFile);
+          mergedWorkflows += 1;
+        }
+      }
+    }
+
+    // 10. Preserve custom freeform notes from source memory.md if edited beyond template
+    let memoryDocAppended = false;
+    const srcMemPath = path.join(sourceDir, "memory.md");
+    const tgtMemPath = path.join(targetDir, "memory.md");
+    const marker = "<!-- DUO-TEAM-STRUCTURED-MEMORY -->";
+    if (fs.existsSync(srcMemPath)) {
+      const srcRaw = fs.readFileSync(srcMemPath, "utf8");
+      const srcBase = (srcRaw.includes(marker) ? srcRaw.slice(0, srcRaw.indexOf(marker)) : srcRaw).trim();
+      const defaultTpl = DEFAULT_MEMORY_TEMPLATE(source.name, source.rootPath).trim();
+      if (srcBase && srcBase !== defaultTpl) {
+        const tgtRaw = fs.existsSync(tgtMemPath)
+          ? fs.readFileSync(tgtMemPath, "utf8")
+          : DEFAULT_MEMORY_TEMPLATE(target.name, target.rootPath);
+        const tgtBase = (tgtRaw.includes(marker) ? tgtRaw.slice(0, tgtRaw.indexOf(marker)) : tgtRaw).trimEnd();
+        const mergedFreeform = `${tgtBase}\n\n---\n\n## 合并自项目：${source.name}（${source.id}）\n\n${srcBase}\n`;
+        writeFileAtomic(tgtMemPath, mergedFreeform);
+        memoryDocAppended = true;
+      }
+    }
+    this.syncMemoryMarkdown(target.id);
+
+    // 11. Audit message inside target project
+    const remapNote =
+      Object.keys(remappedTaskIds).length > 0
+        ? `；冲突任务 ID 自动重映射：${Object.entries(remappedTaskIds)
+            .map(([a, b]) => `${a}→${b}`)
+            .join("、")}`
+        : "";
+    this.postMessage(target.id, {
+      fromAgent: "System",
+      toAgent: "All",
+      kind: "system",
+      content: `已无损合并项目「${source.name}」(${source.id}) 至本项目：任务 +${mergedTasks}、协作消息 +${mergedMessages}、共享记忆 +${mergedMemory}、运行记录 +${mergedRuns}、科研实验 +${mergedExperiments}、Swarm 接力 +${mergedSwarmRelays}${remapNote}。`,
+    });
+    this.touchProject(target.id);
+
+    let sourceDeleted = false;
+    let sourcePurgedPath: string | null = null;
+    if (opts?.deleteSource !== false) {
+      const del = this.deleteProject(source.id, { purgeFiles: opts?.purgeSourceFiles ?? true });
+      sourceDeleted = del.deleted;
+      sourcePurgedPath = del.purgedPath;
+    }
+
+    return {
+      sourceProjectId: source.id,
+      sourceProjectName: source.name,
+      targetProjectId: target.id,
+      targetProjectName: target.name,
+      merged: {
+        tasks: mergedTasks,
+        remappedTaskIds,
+        messages: mergedMessages,
+        memoryItems: mergedMemory,
+        runs: mergedRuns,
+        pinnedFiles: mergedPinned,
+        experiments: mergedExperiments,
+        swarmMembers: mergedSwarmMembers,
+        swarmRelays: mergedSwarmRelays,
+        approvedCommands: mergedApproved,
+        workflows: mergedWorkflows,
+        memoryDocAppended,
+      },
+      sourceDeleted,
+      sourcePurgedPath,
+    };
+  }
+
   private teamDir(project: ProjectRecord): string {
     return project.storageDir ? project.storageDir : path.join(project.rootPath, ".duo-team");
   }
@@ -1300,7 +1841,19 @@ export class TeamLedger {
     if (!project) throw new Error(`项目不存在: ${projectId}`);
     this.getProjectDb(project);
     const memPath = path.join(this.teamDir(project), "memory.md");
-    const next = mode === "append" ? `${fs.readFileSync(memPath, "utf8").trimEnd()}\n\n${content.trim()}\n` : content;
+    let next = content;
+    if (mode === "append") {
+      const existing = fs.existsSync(memPath) ? fs.readFileSync(memPath, "utf8") : "";
+      const marker = "<!-- DUO-TEAM-STRUCTURED-MEMORY -->";
+      if (existing.includes(marker)) {
+        const idx = existing.indexOf(marker);
+        const before = existing.slice(0, idx).trimEnd();
+        const after = existing.slice(idx);
+        next = `${before}\n\n${content.trim()}\n\n${after}`;
+      } else {
+        next = `${existing.trimEnd()}\n\n${content.trim()}\n`;
+      }
+    }
     writeFileAtomic(memPath, next);
     this.touchProject(project.id);
     return { path: memPath, content: next };

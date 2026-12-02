@@ -11,8 +11,10 @@ import {
   type ArtifactCategory,
   type ArtifactPreviewResult,
 } from "./components/ArtifactPreviewModal";
+import { SwarmFlowGraph } from "./components/SwarmFlowGraph";
+import { ProjectManagerModal, type ProjectSummaryItem } from "./components/ProjectManagerModal";
 
-type TabKey = "models" | "board" | "workers" | "feed" | "artifacts";
+type TabKey = "models" | "board" | "workers" | "graph" | "feed" | "artifacts";
 type RolePresetKey = "planner" | "executor" | "reviewer";
 
 interface RoleModelSpec {
@@ -873,6 +875,11 @@ export function AppView() {
   const [expCitationText, setExpCitationText] = useState("");
   const [expNotes, setExpNotes] = useState("");
 
+  // Project Manager modal (list / rename / delete / merge)
+  const [showProjectManager, setShowProjectManager] = useState(false);
+  const [projectSummaries, setProjectSummaries] = useState<ProjectSummaryItem[]>([]);
+  const [pmLoading, setPmLoading] = useState(false);
+
   // Pixel-exact measurement for spring-gliding tab indicator (ResizeObserver + font ready)
   useLayoutEffect(() => {
     const updateGlider = () => {
@@ -890,10 +897,10 @@ export function AppView() {
       ro?.disconnect();
       window.removeEventListener("resize", updateGlider);
     };
-  }, [tab, state?.tasks.length, state?.messages.length, state?.codex.activeThreads.length, state?.memoryItems?.length]);
+  }, [tab, state?.tasks.length, state?.messages.length, state?.codex.activeThreads.length, state?.memoryItems?.length, state?.swarm?.recentRelays.length]);
 
   useEffect(() => {
-    const app = new App({ name: "Duo-Team Workbench", version: "0.7.0" }, {});
+    const app = new App({ name: "Duo-Team Workbench", version: "0.7.1" }, {});
     appRef.current = app;
 
     app.ontoolresult = (result) => {
@@ -1273,6 +1280,118 @@ export function AppView() {
       setNotice(`新建项目失败: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setLoading(false);
+    }
+  }
+
+  async function refreshProjectSummaries() {
+    const app = appRef.current;
+    if (!app) return;
+    setPmLoading(true);
+    try {
+      const res = await app.callServerTool({
+        name: "team_project_manage",
+        arguments: { action: "list" },
+      });
+      const sc = res.structuredContent as { projects?: ProjectSummaryItem[] } | undefined;
+      if (sc?.projects) setProjectSummaries(sc.projects);
+    } catch (err) {
+      setNotice(`读取项目列表失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setPmLoading(false);
+    }
+  }
+
+  async function openProjectManager() {
+    setShowProjectManager(true);
+    await refreshProjectSummaries();
+  }
+
+  async function renameProjectFromUi(projectId: string, newName: string) {
+    const app = appRef.current;
+    if (!app) return;
+    reqSeqRef.current += 1;
+    setPmLoading(true);
+    try {
+      const res = await app.callServerTool({
+        name: "team_project_manage",
+        arguments: { action: "rename", projectId, newName },
+      });
+      const sc = res.structuredContent as { projects?: ProjectSummaryItem[]; dashboard?: DashboardState } | undefined;
+      if (sc?.projects) setProjectSummaries(sc.projects);
+      if (sc?.dashboard) setState(sc.dashboard);
+      setNotice(`项目已重命名为「${newName}」`);
+    } catch (err) {
+      setNotice(`重命名失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setPmLoading(false);
+    }
+  }
+
+  async function deleteProjectFromUi(
+    projectId: string,
+    opts: { purgeFiles: boolean; forceInterruptRunning: boolean }
+  ) {
+    const app = appRef.current;
+    if (!app) return;
+    reqSeqRef.current += 1;
+    setPmLoading(true);
+    try {
+      const res = await app.callServerTool({
+        name: "team_project_manage",
+        arguments: {
+          action: "delete",
+          projectId,
+          purgeFiles: opts.purgeFiles,
+          forceInterruptRunning: opts.forceInterruptRunning,
+        },
+      });
+      const sc = res.structuredContent as { projects?: ProjectSummaryItem[]; dashboard?: DashboardState } | undefined;
+      if (sc?.projects) setProjectSummaries(sc.projects);
+      if (sc?.dashboard) {
+        setState(sc.dashboard);
+        setMemoryDraft(sc.dashboard.memory?.content ?? "");
+      }
+      const txt = (res.content as Array<{ text?: string }> | undefined)?.[0]?.text;
+      setNotice(txt || "项目已安全删除");
+    } catch (err) {
+      setNotice(`删除项目失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setPmLoading(false);
+    }
+  }
+
+  async function mergeProjectsFromUi(
+    sourceProjectId: string,
+    targetProjectId: string,
+    opts: { deleteSource: boolean; purgeSourceFiles: boolean }
+  ) {
+    const app = appRef.current;
+    if (!app) return;
+    reqSeqRef.current += 1;
+    setPmLoading(true);
+    try {
+      const res = await app.callServerTool({
+        name: "team_project_manage",
+        arguments: {
+          action: "merge",
+          sourceProjectId,
+          targetProjectId,
+          deleteSource: opts.deleteSource,
+          purgeSourceFiles: opts.purgeSourceFiles,
+        },
+      });
+      const sc = res.structuredContent as { projects?: ProjectSummaryItem[]; dashboard?: DashboardState } | undefined;
+      if (sc?.projects) setProjectSummaries(sc.projects);
+      if (sc?.dashboard) {
+        setState(sc.dashboard);
+        setMemoryDraft(sc.dashboard.memory?.content ?? "");
+      }
+      const txt = (res.content as Array<{ text?: string }> | undefined)?.[0]?.text;
+      setNotice(txt || "项目已无损合并");
+    } catch (err) {
+      setNotice(`合并项目失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setPmLoading(false);
     }
   }
 
@@ -2112,6 +2231,11 @@ export function AppView() {
     { key: "models", label: "模型与策略" },
     { key: "board", label: "智能调度看板", count: state?.tasks.length ?? 0 },
     { key: "workers", label: "GPT 编队", count: runningCount > 0 ? `${runningCount} 运行中` : activeThreads.length },
+    {
+      key: "graph",
+      label: "关系图",
+      count: (state?.messages.length ?? 0) + (state?.swarm?.recentRelays.length ?? 0),
+    },
     { key: "feed", label: "协作与辩论", count: state?.messages.length ?? 0 },
     { key: "artifacts", label: "文件与备忘", count: state?.memoryItems?.length ?? 0 },
   ];
@@ -2237,6 +2361,16 @@ export function AppView() {
             >
               {showNewProjectDrawer ? "收起" : "+ 新建项目"}
             </button>
+            {state && state.projects.length > 0 && (
+              <button
+                type="button"
+                className="btn sm ghost"
+                onClick={openProjectManager}
+                title="项目管理：重命名、安全删除项目、无损合并两个被拆分的项目"
+              >
+                ⚙️ 管理
+              </button>
+            )}
           </div>
 
           <div className="row">
@@ -4729,7 +4863,43 @@ export function AppView() {
             )}
           </div>
         )}
+
+        {tab === "graph" && (
+          <div className="panel-view">
+            {!activeProject ? (
+              <div className="empty-state">
+                <div style={{ fontSize: 14, fontWeight: 620 }}>尚未绑定项目</div>
+                <div className="muted">初始化或选择一个项目后，即可查看 Multi-Gemini × Multi-GPT 交互关系图与信息流动回放。</div>
+              </div>
+            ) : (
+              <SwarmFlowGraph
+                projectName={activeProject.name}
+                tasks={state?.tasks ?? []}
+                messages={state?.messages ?? []}
+                runs={state?.runs ?? []}
+                activeThreads={activeThreads}
+                swarm={state?.swarm ?? null}
+                onPreviewArtifact={(p) => openArtifactPreview(p)}
+              />
+            )}
+          </div>
+        )}
       </main>
+
+      <ProjectManagerModal
+        open={showProjectManager}
+        activeProjectId={activeProject?.id ?? null}
+        summaries={projectSummaries}
+        loading={pmLoading}
+        onClose={() => setShowProjectManager(false)}
+        onRefresh={refreshProjectSummaries}
+        onSwitch={async (pid) => {
+          await refresh(pid, false);
+        }}
+        onRename={renameProjectFromUi}
+        onDelete={deleteProjectFromUi}
+        onMerge={mergeProjectsFromUi}
+      />
 
       <ArtifactPreviewModal
         open={previewOpen}

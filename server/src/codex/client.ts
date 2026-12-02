@@ -361,7 +361,7 @@ export class CodexAppServerBridge {
 
     try {
       const initRes = await this.requestRaw<{ userAgent?: string }>("initialize", {
-        clientInfo: { name: "duo-team", version: "0.7.0" },
+        clientInfo: { name: "duo-team", version: "0.7.1" },
         capabilities: null,
       });
       if (gen !== this.connGen || this.proc !== child) return;
@@ -1574,6 +1574,24 @@ export class CodexAppServerBridge {
       if (snap) results.push(snap);
     }
     return results;
+  }
+
+  public reassignProjectThreads(
+    fromProjectId: string,
+    toProjectId: string,
+    remappedTaskIds?: Record<string, string>
+  ): string[] {
+    const moved: string[] = [];
+    for (const thread of this.threads.values()) {
+      if (thread.projectId === fromProjectId) {
+        thread.projectId = toProjectId;
+        if (thread.taskId && remappedTaskIds?.[thread.taskId]) {
+          thread.taskId = remappedTaskIds[thread.taskId];
+        }
+        moved.push(thread.threadId);
+      }
+    }
+    return moved;
   }
 
   public async broadcastMessage(

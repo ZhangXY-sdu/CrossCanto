@@ -312,7 +312,7 @@ export function createDuoTeamServer(options: {
 
   const server = new McpServer({
     name: "duo-team",
-    version: "0.7.0",
+    version: "0.7.1",
   });
 
   // 1. Native MCP App HTML resource
@@ -496,7 +496,7 @@ export function createDuoTeamServer(options: {
         "Open or refresh the interactive Duo-Team visual workbench (task board/DAG, GPT model & reasoning effort controls, Gemini+GPT debate feed, live Codex worker control, shared memory, and Codex quota).",
       inputSchema: {
         project: z.string().optional().describe("Optional project ID or workspace absolute path."),
-        tab: z.enum(["board", "feed", "workers", "models", "artifacts"]).optional().describe("Initial UI tab to focus."),
+        tab: z.enum(["board", "feed", "workers", "models", "artifacts", "graph"]).optional().describe("Initial UI tab to focus."),
         refreshCodex: z.boolean().optional().describe("If true, force-refresh live Codex models and subscription quota."),
       },
       _meta: {
@@ -1009,6 +1009,137 @@ export function createDuoTeamServer(options: {
       return {
         content: [{ type: "text", text: summarizeText({ project, reusedExisting, memoryPath: memory.path }) }],
         structuredContent: { project, reusedExisting, memoryPath: memory.path, dashboard } as unknown as Record<string, unknown>,
+      };
+    }
+  );
+
+  server.registerTool(
+    "team_project_manage",
+    {
+      title: "Manage Duo-Team Projects (List / Rename / Delete / Merge)",
+      description:
+        "Manage Duo-Team projects in the ledger: list all projects with task/message/memory/run counts, rename a project, safely delete a project (optionally removing only Duo-Team's .duo-team ledger files without touching user code), or losslessly merge two split projects (combining tasks with collision-safe ID remapping, messages, memories, runs, experiments, Swarm logs & workflows).",
+      inputSchema: {
+        action: z.enum(["list", "rename", "delete", "merge"]),
+        projectId: z.string().optional().describe("Target project ID (required for rename/delete)."),
+        newName: z.string().optional().describe("New project display name (required for rename)."),
+        purgeFiles: z.boolean().optional().describe("For delete: also remove Duo-Team's isolated .duo-team ledger/memory files (never deletes user workspace code). Default false."),
+        forceInterruptRunning: z.boolean().optional().describe("For delete: interrupt any running Codex threads belonging to this project before deleting. Default false."),
+        sourceProjectId: z.string().optional().describe("For merge: source project ID whose data will be merged into targetProjectId."),
+        targetProjectId: z.string().optional().describe("For merge: target project ID that receives all merged tasks, messages, memories, runs & experiments."),
+        deleteSource: z.boolean().optional().describe("For merge: remove source project after merging (default true)."),
+        purgeSourceFiles: z.boolean().optional().describe("For merge: when deleteSource=true, also clean up source's .duo-team ledger files (default true)."),
+      },
+      _meta: { ui: { visibility: ["model", "app"] } },
+    },
+    async (args) => {
+      const liveThreads = bridge.listThreads();
+      const countRunningFor = (pid: string) =>
+        liveThreads.filter(
+          (t) =>
+            (t.status === "running" || t.status === "waiting_approval") &&
+            (t.projectId === pid || threadProjectMap.get(t.threadId) === pid)
+        );
+
+      if (args.action === "list") {
+        const summaries = ledger.listProjectSummaries().map((s) => ({
+          ...s,
+          runningThreadCount: countRunningFor(s.id).length,
+        }));
+        return {
+          content: [{ type: "text", text: summarizeText({ count: summaries.length, projects: summaries }) }],
+          structuredContent: { projects: summaries } as unknown as Record<string, unknown>,
+        };
+      }
+
+      if (args.action === "rename") {
+        if (!args.projectId || !args.newName?.trim()) {
+          throw new Error("重命名项目需要提供 projectId 与 newName");
+        }
+        const project = ledger.renameProject(args.projectId, args.newName.trim());
+        const dashboard = await buildDashboardPayload(project.id, false);
+        const summaries = ledger.listProjectSummaries().map((s) => ({
+          ...s,
+          runningThreadCount: countRunningFor(s.id).length,
+        }));
+        return {
+          content: [{ type: "text", text: `已将项目重命名为「${project.name}」(${project.id})` }],
+          structuredContent: { project, projects: summaries, dashboard } as unknown as Record<string, unknown>,
+        };
+      }
+
+      if (args.action === "delete") {
+        if (!args.projectId) throw new Error("删除项目需要提供 projectId");
+        const proj = ledger.getProject(args.projectId);
+        if (!proj) throw new Error(`项目不存在: ${args.projectId}`);
+        const activeRunning = countRunningFor(proj.id);
+        if (activeRunning.length > 0) {
+          if (!args.forceInterruptRunning) {
+            throw new Error(
+              `项目「${proj.name}」当前仍有 ${activeRunning.length} 个运行中/待审批的 Codex 线程（${activeRunning
+                .map((t) => t.threadId.slice(0, 8))
+                .join(", ")}），请先中止线程或传入 forceInterruptRunning: true。`
+            );
+          }
+          for (const t of activeRunning) {
+            await bridge.interrupt(t.threadId).catch(() => undefined);
+          }
+        }
+        for (const [tid, pid] of threadProjectMap.entries()) {
+          if (pid === proj.id) threadProjectMap.delete(tid);
+        }
+        const result = ledger.deleteProject(proj.id, { purgeFiles: Boolean(args.purgeFiles) });
+        const remaining = ledger.listProjects();
+        const nextProjectId = remaining[0]?.id;
+        const dashboard = await buildDashboardPayload(nextProjectId, false);
+        const summaries = ledger.listProjectSummaries().map((s) => ({
+          ...s,
+          runningThreadCount: countRunningFor(s.id).length,
+        }));
+        return {
+          content: [
+            {
+              type: "text",
+              text: `已删除项目「${result.projectName}」(${result.projectId})${result.purgedFiles ? "，并已清理其 .duo-team 账本文件（业务代码完好无损）" : "（保留磁盘上的 .duo-team 目录）"}。`,
+            },
+          ],
+          structuredContent: { result, projects: summaries, dashboard } as unknown as Record<string, unknown>,
+        };
+      }
+
+      // action === "merge"
+      if (!args.sourceProjectId || !args.targetProjectId) {
+        throw new Error("合并项目需要提供 sourceProjectId 与 targetProjectId");
+      }
+      const src = ledger.getProject(args.sourceProjectId);
+      const tgt = ledger.getProject(args.targetProjectId);
+      if (!src) throw new Error(`源项目不存在: ${args.sourceProjectId}`);
+      if (!tgt) throw new Error(`目标项目不存在: ${args.targetProjectId}`);
+
+      const result = ledger.mergeProjects(src.id, tgt.id, {
+        deleteSource: args.deleteSource ?? true,
+        purgeSourceFiles: args.purgeSourceFiles ?? true,
+      });
+
+      // Seamlessly migrate in-memory bridge threads & threadProjectMap from source -> target
+      bridge.reassignProjectThreads(src.id, tgt.id, result.merged.remappedTaskIds);
+      for (const [tid, pid] of threadProjectMap.entries()) {
+        if (pid === src.id) threadProjectMap.set(tid, tgt.id);
+      }
+
+      const dashboard = await buildDashboardPayload(tgt.id, false);
+      const summaries = ledger.listProjectSummaries().map((s) => ({
+        ...s,
+        runningThreadCount: countRunningFor(s.id).length,
+      }));
+      return {
+        content: [
+          {
+            type: "text",
+            text: `已将项目「${result.sourceProjectName}」无损合并至「${result.targetProjectName}」（任务 +${result.merged.tasks}、消息 +${result.merged.messages}、记忆 +${result.merged.memoryItems}、运行记录 +${result.merged.runs}、实验 +${result.merged.experiments}）${result.sourceDeleted ? "，并已移除源项目" : "，已保留源项目备份"}。`,
+          },
+        ],
+        structuredContent: { result, projects: summaries, dashboard } as unknown as Record<string, unknown>,
       };
     }
   );

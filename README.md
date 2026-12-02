@@ -14,11 +14,11 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-0.7.0-4f46e5?style=flat-square" alt="Version" />
+  <img src="https://img.shields.io/badge/Version-0.7.1-4f46e5?style=flat-square" alt="Version" />
   <img src="https://img.shields.io/badge/Extra%20API%20Cost-%240-10b981?style=flat-square" alt="Zero Extra API Cost" />
-  <img src="https://img.shields.io/badge/Tests-27%20Passing%20(8--Class%20Chaos)-10b981?style=flat-square" alt="27 Tests Passing" />
+  <img src="https://img.shields.io/badge/Tests-28%20Passing%20(8--Class%20Chaos)-10b981?style=flat-square" alt="28 Tests Passing" />
   <img src="https://img.shields.io/badge/Multi--Agent-Gemini%20Swarm%20%C3%97%20GPT%20Codex-6366f1?style=flat-square" alt="Hybrid Swarm" />
-  <img src="https://img.shields.io/badge/MCP%20Tools-35%20Ready-0ea5e9?style=flat-square" alt="35 MCP Tools" />
+  <img src="https://img.shields.io/badge/MCP%20Tools-36%20Ready-0ea5e9?style=flat-square" alt="36 MCP Tools" />
   <img src="https://img.shields.io/badge/Node-%3E%3D22.5%20(node%3Asqlite)-339933?style=flat-square" alt="Node 22.5+" />
   <img src="https://img.shields.io/badge/License-MIT-f59e0b?style=flat-square" alt="MIT License" />
 </p>
@@ -82,7 +82,10 @@ Refresh plugins in **Antigravity → Plugins Manager** (or restart Antigravity o
 - **🌿 Git Worktree Diff Reviewer & Conflict-Safe Merge Wizard (`team_worktree_manage` + UI)**: Inspect parallel agent worktrees, review bounded unified diffs inline, safely merge via `--no-ff` or `--squash` with **automatic `git merge --abort` rollback on conflicts** (listing exact conflicting files), and clean up worktrees + branches in 1 click.
 - **$0 Extra API Cost · Official Protocols Only**: Antigravity stays the human-initiated interactive host while `codex app-server --listen stdio://` explicitly strips `OPENAI_API_KEY` and `CODEX_API_KEY`.
 - **True Multi-Gemini × Multi-GPT Hybrid Swarm Bridge + Codex Rich Trace + Multi-Format Previewer**: Real-time `reasoning`, `commandExecution`, `fileChange` diffs, `imageView`, and built-in secure previewing for **Images, PPTX, DOCX, PDF, LaTeX, and CSV/XLSX**.
-- **Smart Same-Folder Reuse + Opt-In Isolation + Click-to-Expand DAG**: Same-folder collaboration stages automatically reuse the existing project & shared memory (zero accidental splits), while explicit `forceNew: true` / UI toggle isolates unrelated topics in `.duo-team/projects/<id>/`; narrow-pane DAG cards wrap cleanly and expand inline on click.
+- **🕸️ Swarm-Style Interactive Flow Graph + Project Management Center (`v0.7.1`)**:
+  - **Interactive Relationship & Flow Graph Tab**: Timeline playback/stepping (`0.5×–4×`, even vs. real-time pacing, Live mode), **Hive** topology vs. **Mentions** flow modes, Hide Inactive & Expand `@all` switches, frequency-weighted curved edges with animated information packets, draggable capsules, click-to-inspect history, and 1-click **PNG/SVG** export.
+  - **Project Management Center (`team_project_manage` + Header `⚙️ Manage` Modal)**: Inspect per-project stats, rename, safely delete projects (optional `.duo-team` ledger purge that never touches user code and guards running threads & sibling ledgers), and **losslessly merge two projects in one SQLite transaction** (auto-remapping colliding task IDs & dependencies, deduplicating memory + FTS5 sync, migrating live bridge threads).
+  - **Smart Same-Folder Reuse & Click-to-Expand DAG**: Same-folder collaboration stages automatically reuse the existing project & shared memory; narrow-pane DAG cards wrap cleanly and expand inline on click.
 
 ---
 
@@ -208,7 +211,7 @@ Stored in `<workspace>/.duo-team/workflows/<presetId>.json` (generated automatic
 
 - **Codex Control & Squads (7)**: `codex_status`, `codex_spawn`, `codex_spawn_batch`, `codex_broadcast`, `codex_wait`, `codex_message`, `codex_control` (`interrupt`, `approve`, `approve_session`, `decline`, `cancel`)
 - **Hybrid Swarm Bridge (2)**: `team_swarm_sync` (`register`, `update_member`, `status`, `sync_overview`, `claim_files`, `renew_locks`, `release_files`), `team_swarm_relay` (`to_gpt`, `to_swarm` with `waitForEvent` & `onlyUnread`)
-- **Ledger, DAG Scheduling, Research & Worktree Merge (12)**: `team_project_init` (`forceNew`), `team_board_read`, `team_task_upsert`, `team_message_post`, `team_verify_task` (VerifyGuard sandbox + whitelist), `team_schedule_plan`, `team_auto_dispatch` (atomic SQLite claim + rollback), `team_self_heal`, `team_workflow_preset`, `team_research_log` (`add`, `list`, `compare`, `verify_citation`, `export_md`), `team_worktree_manage` (`list`, `diff`, `merge`, `cleanup`), `open_workbench`
+- **Ledger, DAG Scheduling, Research & Worktree Merge (13)**: `team_project_init` (`forceNew`), `team_project_manage` (`list`, `rename`, `delete`, `merge`), `team_board_read`, `team_task_upsert`, `team_message_post`, `team_verify_task` (VerifyGuard sandbox + whitelist), `team_schedule_plan`, `team_auto_dispatch` (atomic SQLite claim + rollback), `team_self_heal`, `team_workflow_preset`, `team_research_log` (`add`, `list`, `compare`, `verify_citation`, `export_md`), `team_worktree_manage` (`list`, `diff`, `merge`, `cleanup`), `open_workbench`
 - **Memory & Workspace Intelligence (4)**: `team_memory`, `team_memory_search`, `team_memory_add`, `team_project_map`
 - **Embedded Workbench App-Only Tools (10)**: `ui_dashboard_state` (`knownRevision`), `ui_update_model_config`, `ui_human_decision`, `ui_approve_verify`, `ui_check_codex_update`, `ui_upgrade_codex_cli`, `ui_toggle_pin_file`, `ui_workspace_inspect`, `ui_thread_activity_detail`, `ui_preview_artifact`
 
@@ -221,7 +224,7 @@ Stored in `<workspace>/.duo-team/workflows/<presetId>.json` (generated automatic
 ```bash
 npm run typecheck   # Type-check server + React UI
 npm run build       # Compile TypeScript server + single-file Vite workbench HTML
-npm test            # Run all 27 automated tests (8-class Chaos Fault-Injection, SIGKILL crash recovery, MCP cold-start reconciliation, 429 circuit breaker, dual-worker SQLite stress, VerifyGuard, real Git Worktree merge & isolation)
+npm test            # Run all 28 automated tests (8-class Chaos Fault-Injection, project delete/merge, SIGKILL crash recovery, MCP cold-start reconciliation, 429 circuit breaker, dual-worker SQLite stress, VerifyGuard, real Git Worktree merge & isolation)
 ```
 
 - **Zero Credential Handling & VerifyGuard Sandbox**: Never requests or stores API keys/OAuth tokens; strips 13 secret env vars on verification and applies `shell: false` direct argv execution + macOS Seatbelt confinement + human approval gates.
