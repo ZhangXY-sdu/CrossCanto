@@ -642,25 +642,21 @@ export class TeamLedger {
     const requestedName = opts?.name?.trim() || "";
 
     if (!opts?.forceNew && samePathProjects.length > 0) {
-      // If a distinct project name is given in an already-used folder, isolate it as a separate project!
-      if (requestedName) {
-        const sameName = samePathProjects.find((p) => p.name.toLowerCase() === requestedName.toLowerCase());
-        if (sameName) {
-          const patch = { ...opts };
-          delete patch.forceNew;
-          if (Object.keys(patch).length > 0) return this.updateProject(sameName.id, patch);
-          this.getProjectDb(sameName);
-          return sameName;
-        }
-        // Different name in same folder -> fall through to create an isolated project!
-      } else {
-        const existing = samePathProjects[0];
-        const patch = { ...opts };
-        delete patch.forceNew;
-        if (Object.keys(patch).length > 0) return this.updateProject(existing.id, patch);
-        this.getProjectDb(existing);
-        return existing;
+      // Reuse existing project in the same folder by default so multi-stage work never loses shared memory!
+      // Only create a second isolated project in the same folder when forceNew: true is explicitly passed.
+      const existing =
+        (requestedName
+          ? samePathProjects.find((p) => p.name.toLowerCase() === requestedName.toLowerCase())
+          : undefined) ?? samePathProjects[0];
+      const patch = { ...opts };
+      delete patch.forceNew;
+      // Preserve the existing project's established name when a stage label is passed without forceNew
+      if (requestedName && existing.name.toLowerCase() !== requestedName.toLowerCase()) {
+        delete patch.name;
       }
+      if (Object.keys(patch).length > 0) return this.updateProject(existing.id, patch);
+      this.getProjectDb(existing);
+      return existing;
     }
 
     const globalCfg = this.getGlobalSettings();

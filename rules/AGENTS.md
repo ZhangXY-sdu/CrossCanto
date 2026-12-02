@@ -3,8 +3,10 @@
 When working in a Duo-Team enabled project:
 
 1. **默认简体中文交流（Chinese-First Communication）**：除非用户明确要求英文或目标产物本身为英文论文/代码，Gemini 与 Codex 之间的一切协作消息、任务计划、评审意见、辩论立论与反驳、共享记忆（`memory.md`）以及对用户的汇报，**一律使用简体中文**（代码标识符、命令与原始英文文献引文保留原样）。
-2. **严格跨项目隔离铁律（Strict Project Isolation）**：
-   - 每开启一个新工作区或一个与当前已有项目无关的新主题（如「做 PPT」「新实验仓库」「另一篇论文」），**必须先调用 `team_project_init(rootPath=..., name=..., forceNew=true)`** 创建完全独立的项目账本与记忆；
+2. **项目复用优先 + 按需隔离铁律（Smart Reuse & Strict Isolation）**：
+   - **不同目录**自动独立隔离，直接调用 `team_project_init(rootPath=..., name=...)` 即可；
+   - **同一项目的不同协作阶段（如方案 → 编码 → 复现 → 审稿 → 返工）严禁传 `forceNew=true`**！应直接复用同一 `project` ID，完整保留该项目的 `memory.md`、历史决策与任务账本；
+   - **仅在同一文件夹内做完全无关的新主题（如把「提案大赛 PPT」和「实证论文」放同一个目录）时**，才显式传 `forceNew=true` 拆出独立账本；
    - 后续所有 Duo-Team 工具调用（`team_task_upsert`、`team_message_post`、`team_memory_add`、`codex_spawn`、`codex_spawn_batch`、`codex_broadcast` 等）**必须显式传入该项目的 `project` ID**，绝不省略参数以免污染其他项目！
 3. **Single Source of Truth**：项目目标、已确认决策、方法口径与避坑记录统一维护在该项目专属的 `memory.md`（`team_memory` / `team_memory_add`），所有委派任务写入该项目账本（`team_task_upsert`）。
 3. **真实跨模型协作 & 支持并发多开 Subagent**：

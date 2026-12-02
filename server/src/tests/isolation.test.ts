@@ -88,20 +88,30 @@ test("Strict Project Isolation: same-folder multi-projects, cwd auto-create, rej
   try {
     await Promise.all([duo.server.connect(serverTransport), client.connect(clientTransport)]);
 
-    // 1. Create TWO completely isolated projects inside the EXACT SAME folder!
+    // 1. Same-folder stage call WITHOUT forceNew MUST reuse existing project & preserve memory (no accidental split!)
     const pResearchRes = await client.callTool({
       name: "team_project_init",
       arguments: { rootPath: sharedDir, name: "实证研究" },
     });
     const pResearch = (pResearchRes.structuredContent as { project: { id: string; storageDir: string | null } }).project;
 
+    const pSameStageRes = await client.callTool({
+      name: "team_project_init",
+      arguments: { rootPath: sharedDir, name: "实证研究 - 回归阶段" },
+    });
+    const pSameStageSc = pSameStageRes.structuredContent as { project: { id: string; name: string }; reusedExisting?: boolean };
+    assert.equal(pSameStageSc.project.id, pResearch.id, "Different stage label in same folder without forceNew must reuse project & memory");
+    assert.equal(pSameStageSc.project.name, "实证研究", "Reusing project must preserve original established project name");
+    assert.equal(pSameStageSc.reusedExisting, true);
+
+    // Explicit forceNew: true creates a SECOND completely isolated project inside the EXACT SAME folder!
     const pPptRes = await client.callTool({
       name: "team_project_init",
-      arguments: { rootPath: sharedDir, name: "提案大赛 PPT" },
+      arguments: { rootPath: sharedDir, name: "提案大赛 PPT", forceNew: true },
     });
     const pPpt = (pPptRes.structuredContent as { project: { id: string; storageDir: string | null } }).project;
 
-    assert.notEqual(pResearch.id, pPpt.id, "Different topic names in same folder must create separate projects");
+    assert.notEqual(pResearch.id, pPpt.id, "Explicit forceNew=true in same folder must create separate isolated project");
     assert.ok(pPpt.storageDir && pPpt.storageDir.includes(pPpt.id), "Second project in same folder gets isolated storageDir");
 
     // 2. Writing WITHOUT project when >1 projects exist must FAIL strictly (no silent leak to projects[0])

@@ -972,13 +972,13 @@ export function createDuoTeamServer(options: {
   server.registerTool(
     "team_project_init",
     {
-      title: "Initialize or Create Isolated Duo-Team Project",
+      title: "Initialize or Reuse Duo-Team Project",
       description:
-        "Register or create an isolated Duo-Team project for a workspace directory. If a different name is supplied or forceNew=true, creates a completely isolated ledger/memory inside .duo-team/projects/<id>/ even within the same folder so unrelated topics (e.g. a PPT contest vs. a research paper) never mix.",
+        "Bind a workspace directory to its Duo-Team project ledger. Different directories are automatically isolated. Inside the SAME directory, existing projects & shared memory are REUSED by default across collaboration stages so memory is never fragmented; ONLY pass forceNew=true when intentionally separating two totally unrelated topics in the same folder (e.g. a PPT contest vs. a research paper).",
       inputSchema: {
         rootPath: z.string().min(1).describe("Absolute path of the real project folder (code, paper, research data, etc.)."),
-        name: z.string().optional().describe("Distinct project name (supplying a new name in an existing folder automatically creates an isolated project)."),
-        forceNew: z.boolean().optional().describe("Force creating a brand-new isolated project ledger even in a directory that already has projects."),
+        name: z.string().optional().describe("Project display name when creating a new project (reuses existing project in the same folder unless forceNew=true)."),
+        forceNew: z.boolean().optional().describe("Set true ONLY when intentionally creating a separate isolated ledger for an unrelated topic inside a folder that already has a project. Never set true just for a new phase/stage of the same project."),
         mode: z.enum(["plan_execute", "co_create", "parallel_research", "debate", "autonomous_team", "custom"]).optional(),
         defaultCodexModel: z.string().nullable().optional(),
         defaultCodexEffort: EFFORT_SCHEMA.nullable().optional(),
@@ -990,6 +990,8 @@ export function createDuoTeamServer(options: {
       _meta: { ui: { visibility: ["model", "app"] } },
     },
     async (args) => {
+      const resolvedRoot = path.resolve(args.rootPath);
+      const existedBefore = ledger.listProjects().some((p) => p.rootPath === resolvedRoot);
       const project = ledger.ensureProject(args.rootPath, {
         name: args.name,
         forceNew: args.forceNew,
@@ -1001,11 +1003,12 @@ export function createDuoTeamServer(options: {
         defaultApprovalPolicy: args.defaultApprovalPolicy,
         maxReworks: args.maxReworks,
       });
+      const reusedExisting = existedBefore && !args.forceNew;
       const memory = ledger.readMemory(project.id);
       const dashboard = await buildDashboardPayload(project.id, false);
       return {
-        content: [{ type: "text", text: summarizeText({ project, memoryPath: memory.path }) }],
-        structuredContent: { project, memoryPath: memory.path, dashboard } as unknown as Record<string, unknown>,
+        content: [{ type: "text", text: summarizeText({ project, reusedExisting, memoryPath: memory.path }) }],
+        structuredContent: { project, reusedExisting, memoryPath: memory.path, dashboard } as unknown as Record<string, unknown>,
       };
     }
   );

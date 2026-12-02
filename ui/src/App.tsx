@@ -778,8 +778,10 @@ export function AppView() {
   const [isMemoryDirty, setIsMemoryDirty] = useState(false);
   const [newProjectPath, setNewProjectPath] = useState("");
   const [newProjectName, setNewProjectName] = useState("");
-  const [newProjectForceNew, setNewProjectForceNew] = useState(true);
+  const [newProjectForceNew, setNewProjectForceNew] = useState(false);
   const [showNewProjectDrawer, setShowNewProjectDrawer] = useState(false);
+  const [expandedDagNodes, setExpandedDagNodes] = useState<Record<string, boolean>>({});
+  const [dagExpandAll, setDagExpandAll] = useState(false);
   const [expandedThreads, setExpandedThreads] = useState<Record<string, boolean>>({});
   const [expandedActivityKey, setExpandedActivityKey] = useState<Record<string, boolean>>({});
   const [activityDetails, setActivityDetails] = useState<Record<string, ActivityDetailRecord | null>>({});
@@ -3206,12 +3208,25 @@ export function AppView() {
                   <div className="card stagger" style={{ "--i": 0 } as React.CSSProperties}>
                     <div className="row-between">
                       <div>
-                        <div className="section-title">执行顺序流程图（从左到右按批次推进）</div>
+                        <div className="section-title">执行顺序流程图（从左到右按批次推进 · 点击任意任务可展开详情）</div>
                         <div className="muted">同一列里的任务会 <strong>同时并行做</strong>，箭头指向的下一批会等前面全部完成后自动启动；紫色边框是最关键主线。</div>
                       </div>
-                      <span className="muted" style={{ fontWeight: 600 }}>
-                        进度 {schedule.doneTasks}/{schedule.totalTasks} · 当前可启动 {schedule.readyTasks.length}
-                      </span>
+                      <div className="row" style={{ gap: 8 }}>
+                        <span className="muted" style={{ fontWeight: 600 }}>
+                          进度 {schedule.doneTasks}/{schedule.totalTasks} · 当前可启动 {schedule.readyTasks.length}
+                        </span>
+                        <button
+                          type="button"
+                          className="btn sm ghost"
+                          onClick={() => {
+                            const next = !dagExpandAll;
+                            setDagExpandAll(next);
+                            if (!next) setExpandedDagNodes({});
+                          }}
+                        >
+                          {dagExpandAll ? "收起全部" : "展开全部"}
+                        </button>
+                      </div>
                     </div>
                     <div className="row" style={{ fontSize: 11.5 }}>
                       <span className="pill running"><span className="dot pulse" />进行中</span>
@@ -3232,21 +3247,67 @@ export function AppView() {
                               const t = taskMap.get(tid);
                               if (!t) return null;
                               const isCrit = criticalSet.has(tid);
+                              const isExpanded = dagExpandAll || Boolean(expandedDagNodes[tid]);
                               return (
-                                <div key={tid} className={`dag-node ${isCrit ? "critical" : ""}`} title={`${tid} · ${t.title}（执行：${t.owner}）`}>
-                                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                <button
+                                  key={tid}
+                                  type="button"
+                                  className={`dag-node ${isCrit ? "critical" : ""} ${isExpanded ? "expanded" : ""}`}
+                                  onClick={() =>
+                                    setExpandedDagNodes((prev) => ({
+                                      ...prev,
+                                      [tid]: !isExpanded,
+                                    }))
+                                  }
+                                  title="点击展开/收起任务完整标题、依赖与说明"
+                                >
+                                  <div className="dag-node-title">
                                     {isCrit ? "⭐ " : ""}
-                                    <strong>{t.title}</strong>
-                                  </span>
-                                  <div className="row" style={{ gap: 4, flexShrink: 0 }}>
-                                    <span className={`pill ${t.owner}`} style={{ fontSize: 10 }}>
-                                      {t.owner === "codex" ? "GPT" : t.owner === "gemini" ? "Gemini" : "人工"}
-                                    </span>
-                                    <span className={`pill ${t.status}`} style={{ fontSize: 10 }}>
-                                      {STATUS_LABELS[t.status] ?? t.status}
-                                    </span>
+                                    {t.title}
                                   </div>
-                                </div>
+                                  <div className="row-between" style={{ gap: 4 }}>
+                                    <div className="row" style={{ gap: 4 }}>
+                                      <span className="muted" style={{ fontFamily: "var(--mono)", fontSize: 10.5 }}>{t.id}</span>
+                                      <span className={`pill ${t.owner}`} style={{ fontSize: 10 }}>
+                                        {t.owner === "codex" ? "GPT" : t.owner === "gemini" ? "Gemini" : "人工"}
+                                      </span>
+                                      <span className={`pill ${t.status}`} style={{ fontSize: 10 }}>
+                                        {STATUS_LABELS[t.status] ?? t.status}
+                                      </span>
+                                    </div>
+                                    <span className="muted" style={{ fontSize: 10.5 }}>{isExpanded ? "▴" : "▾"}</span>
+                                  </div>
+                                  {isExpanded && (
+                                    <div className="dag-node-detail">
+                                      <div>
+                                        <strong>执行：</strong>
+                                        {t.owner === "codex" ? "GPT (Codex)" : t.owner === "gemini" ? "Gemini" : "人工"}
+                                        {" · "}
+                                        <strong>复核：</strong>
+                                        {t.reviewer === "codex" ? "GPT" : t.reviewer === "gemini" ? "Gemini" : t.reviewer}
+                                      </div>
+                                      {t.dependsOn.length > 0 && (
+                                        <div><strong>前置依赖：</strong>{t.dependsOn.join("、")}</div>
+                                      )}
+                                      {t.description && (
+                                        <div>
+                                          <strong>说明：</strong>
+                                          {t.description.slice(0, 180)}
+                                          {t.description.length > 180 ? "..." : ""}
+                                        </div>
+                                      )}
+                                      {t.acceptanceCriteria && (
+                                        <div><strong>验收标准：</strong>{t.acceptanceCriteria}</div>
+                                      )}
+                                      {t.lastVerify && (
+                                        <div>
+                                          <strong>最近验收：</strong>
+                                          {t.lastVerify.passed ? "✅ 通过" : t.lastVerify.requiresApproval ? "⚠️ 待放行" : "❌ 未通过"}
+                                        </div>
+                                      )}
+                                    </div>
+                                  )}
+                                </button>
                               );
                             })}
                           </div>
