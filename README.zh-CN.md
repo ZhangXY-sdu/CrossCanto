@@ -1,12 +1,13 @@
 <p align="center">
-  <img src="assets/logo.svg" width="96" height="96" alt="Duo-Team Logo" />
+  <img src="assets/logo.svg" width="104" height="104" alt="CrossCanto 交鸣 Logo" />
 </p>
 
-<h1 align="center">Duo-Team</h1>
+<h1 align="center">CrossCanto · 交鸣</h1>
 
 <p align="center">
-  <strong>订阅制原生 Multi-Gemini（Antigravity + Swarm）× Multi-GPT（OpenAI Codex CLI）双强多 Agent 协作工作台</strong><br/>
-  $0 额外 API 费用 · 官方协议直连 · Swarm 混合蜂群通信 · Codex 级详细思考追踪 & 多格式内置预览 · 严格跨项目隔离 · 全档位双订阅适配 · 6 大协作模式
+  <strong>和而不同，协作求真。</strong><br/>
+  <em>Different minds. Better outcomes.</em><br/>
+  开源、订阅制原生的多模型科研与工程协作工作台（Multi-Gemini × Multi-GPT）<sub> · 原名 Duo-Team，100% 向下兼容</sub>
 </p>
 
 <p align="center">
@@ -14,14 +15,19 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-0.7.1-4f46e5?style=flat-square" alt="Version" />
-  <img src="https://img.shields.io/badge/Extra%20API%20Cost-%240-10b981?style=flat-square" alt="Zero Extra API Cost" />
-  <img src="https://img.shields.io/badge/Tests-28%20Passing%20(8--Class%20Chaos)-10b981?style=flat-square" alt="28 Tests Passing" />
-  <img src="https://img.shields.io/badge/Multi--Agent-Gemini%20Swarm%20%C3%97%20GPT%20Codex-6366f1?style=flat-square" alt="Hybrid Swarm" />
-  <img src="https://img.shields.io/badge/MCP%20Tools-36%20Ready-0ea5e9?style=flat-square" alt="36 MCP Tools" />
+  <img src="https://img.shields.io/badge/Version-0.8.0-3b4cca?style=flat-square" alt="Version" />
+  <img src="https://img.shields.io/badge/Extra%20API%20Cost-%240-047857?style=flat-square" alt="Zero Extra API Cost" />
+  <img src="https://img.shields.io/badge/Tests-28%20Passing%20(8--Class%20Chaos)-047857?style=flat-square" alt="28 Tests Passing" />
+  <img src="https://img.shields.io/badge/Multi--Agent-Gemini%20Swarm%20%C3%97%20GPT%20Codex-3b4cca?style=flat-square" alt="Hybrid Swarm" />
+  <img src="https://img.shields.io/badge/MCP%20Tools-36%20Ready-0284c7?style=flat-square" alt="36 MCP Tools" />
   <img src="https://img.shields.io/badge/Node-%3E%3D22.5%20(node%3Asqlite)-339933?style=flat-square" alt="Node 22.5+" />
-  <img src="https://img.shields.io/badge/License-MIT-f59e0b?style=flat-square" alt="MIT License" />
+  <img src="https://img.shields.io/badge/License-MIT-b45309?style=flat-square" alt="MIT License" />
 </p>
+
+> **为什么叫 CrossCanto（交鸣）？**
+> *Cross*（交叉、对位、互相质询）+ *Canto*（诗章、复调声部）。真正有价值的多 Agent 协作，从来不是让多个模型互相附和，而是**保持不同智能的独立视角，在盲法研究、交叉质疑、沙箱验证与辩论对位中，把差异转化为更可靠的研究与工程产出**——**和而不同，协作求真**。
+>
+> *(注：项目由 `Duo-Team` 正式品牌升级为 `CrossCanto · 交鸣`，底层插件 ID 与 `.duo-team/` 项目账本 100% 原地兼容，老用户无感平滑升级。)*
 
 ---
 
@@ -52,10 +58,10 @@
 直接把下面这段话原样发给 Antigravity，它会自动检查环境、拉取仓库、编译构建并挂载好插件：
 
 ```text
-请帮我安装并配置 Duo-Team 插件（https://github.com/ZhangXY-sdu/duo-team.git）：
+请帮我安装并配置 CrossCanto（交鸣 · 原 Duo-Team）插件（https://github.com/ZhangXY-sdu/duo-team.git）：
 1. 先检查本机 Node.js 版本是否 >= 22.5.0，以及是否已安装并登录 OpenAI Codex CLI（codex --version && codex login status），若缺少请提示我安装步骤；
-2. 将仓库克隆到合适目录（如 ~/Documents/duo-team），运行 ./install.sh 完成依赖安装、构建并软链挂载到 ~/.gemini/config/plugins/duo-team；
-3. 安装完成后请帮我验证插件是否就绪，并直接打开 Duo-Team 可视化工作台给我看！
+2. 将仓库克隆到合适目录（如 ~/Documents/crosscanto），运行 ./install.sh 完成依赖安装、构建并软链挂载到 Antigravity 插件目录；
+3. 安装完成后请帮我验证插件是否就绪，并直接打开 CrossCanto 可视化工作台给我看！
 ```
 
 ### 方式 B：终端手动一键安装（3 条命令）
@@ -423,8 +429,9 @@ npm test            # 运行全部 28 项自动化测试（含 8 大类 Chaos �
 - [x] **v0.1 ~ v0.4**：官方 `codex app-server` 多路复用桥 + 内嵌 MCP App 工作台 + 智能 DAG 调度与自愈 + SQLite FTS5 备忘 + 全档位双订阅适配 + 可视化自定义工作流
 - [x] **v0.5**：Antigravity `/swarm` × Duo-Team 混合蜂群通信桥 + Codex 级详细思考/执行轨迹 + 多格式内置安全预览器（图片/PPTX/DOCX/PDF/LaTeX/CSV/XLSX）+ 严格跨项目隔离
 - [x] **v0.6**：VerifyGuard 沙箱验收与白名单审批 + SQLite 原子任务认领 + 规范路径/目录重叠/TTL 租约文件锁 + 事件驱动 GPT→Swarm 唤醒 + AI 科研实验与参考文献核验台账 + Git Worktree Diff 审查与冲突自动回滚合并向导
-- [x] **v0.7（当前版本）**：**崩溃恢复与冷启对账内核** + **429/0% 额度即时熔断器与审批超时看门狗** + **8 大类 Chaos 故障注入套件（27/27 全绿）** + **[真实 Dogfooding 全流程实录](./docs/case-study-dogfooding.md)** + **[四领域公开可复现 Benchmark 实测报告](./benchmarks/RESULTS.md)** + 窄屏可点击展开 DAG 与同目录默认复用记忆
-- [ ] **v0.8（规划中）**：跨平台 Linux/Windows 验证沙箱完善、全双工事件驱动 Swarm 协议与自动化科研参考文献 DOI 在线核验
+- [x] **v0.7**：崩溃恢复与冷启对账内核 + 429/0% 额度即时熔断器与审批超时看门狗 + 8 大类 Chaos 故障注入套件（28/28 全绿）+ [真实 Dogfooding 全流程实录](./docs/case-study-dogfooding.md) + [四领域公开可复现 Benchmark 实测报告](./benchmarks/RESULTS.md) + 窄屏可点击展开 DAG 与同目录默认复用记忆
+- [x] **v0.8（当前版本）**：**正式品牌重塑为 CrossCanto · 交鸣（「和而不同，协作求真」）** + 全新复调 Logo 与精密工作室 × 学术编辑风 UI 重构 + **Swarm 风格交互式关系图与时间轴信息流回放（支持导出 PNG/SVG）** + **项目管理中心（重命名 / 安全删除 / SQLite 事务级无损合并两个项目）**
+- [ ] **v0.9（规划中）**：跨平台 Linux/Windows 验证沙箱完善、全双工事件驱动 Swarm 协议与自动化科研参考文献 DOI 在线核验
 
 ---
 

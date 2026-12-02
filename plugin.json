@@ -1,12 +1,12 @@
 {
   "name": "duo-team",
-  "displayName": "Duo-Team (Gemini + GPT)",
-  "version": "0.7.1",
-  "description": "Subscription-native Multi-Gemini (Antigravity + Swarm) × Multi-GPT (Codex CLI) collaboration workbench with sandboxed VerifyGuard, atomic DAG dispatch, AI Research Experiment & Citation Ledger, Git Worktree Safe Merge Wizard, event-driven Swarm bridge, and built-in multi-format deliverable previewer.",
+  "displayName": "CrossCanto · 交鸣",
+  "version": "0.8.0",
+  "description": "Different minds. Better outcomes. 和而不同，协作求真 —— The open-source, subscription-native multi-agent workbench for research and engineering (formerly Duo-Team): Multi-Gemini × Multi-GPT orchestration, interactive Swarm Flow Graph, VerifyGuard sandbox, AI Research Ledger, Git Worktree Safe Merge & Project Manager.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "启动 Duo-Team 规划执行模式：先检查 Codex 状态，然后制定项目任务拆解计划并让 Codex 评审",
-    "启动双盲并行研究模式：让 Gemini 和 Codex 独立分析当前项目材料，再交叉对比分歧",
-    "打开 Duo-Team 可视化工作台，查看当前项目任务看板、协作流与 Codex 实时额度"
+    "启动 CrossCanto（交鸣）规划执行模式：先检查 Codex 状态，制定项目任务拆解计划并让 Codex 独立挑刺评审",
+    "启动双盲并行研究模式：让 Gemini 和 Codex 互不可见地独立分析当前材料，再交叉质询分歧与共识",
+    "打开 CrossCanto 可视化工作台，查看任务看板、交互式信息流关系图与项目共享记忆"
   ]
 }

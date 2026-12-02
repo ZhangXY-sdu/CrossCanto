@@ -1,12 +1,13 @@
 <p align="center">
-  <img src="assets/logo.svg" width="96" height="96" alt="Duo-Team Logo" />
+  <img src="assets/logo.svg" width="104" height="104" alt="CrossCanto Logo" />
 </p>
 
-<h1 align="center">Duo-Team</h1>
+<h1 align="center">CrossCanto · 交鸣</h1>
 
 <p align="center">
-  <strong>Subscription-Native Multi-Gemini (Antigravity + Swarm) × Multi-GPT (OpenAI Codex CLI) Collaboration Workbench</strong><br/>
-  $0 Extra API Cost · Official Protocol Bridge · Hybrid Swarm Relay & File Locks · Codex-Style Rich Step Trace & Built-In Multi-Format Previewer · Strict Project Isolation · Multi-Tier Subscription Adaptation
+  <strong>Different minds. Better outcomes.</strong><br/>
+  The open-source, subscription-native multi-agent workbench for research and engineering.<br/>
+  <em>和而不同，协作求真。</em> <sub>(formerly Duo-Team · 100% backward-compatible)</sub>
 </p>
 
 <p align="center">
@@ -14,14 +15,19 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-0.7.1-4f46e5?style=flat-square" alt="Version" />
-  <img src="https://img.shields.io/badge/Extra%20API%20Cost-%240-10b981?style=flat-square" alt="Zero Extra API Cost" />
-  <img src="https://img.shields.io/badge/Tests-28%20Passing%20(8--Class%20Chaos)-10b981?style=flat-square" alt="28 Tests Passing" />
-  <img src="https://img.shields.io/badge/Multi--Agent-Gemini%20Swarm%20%C3%97%20GPT%20Codex-6366f1?style=flat-square" alt="Hybrid Swarm" />
-  <img src="https://img.shields.io/badge/MCP%20Tools-36%20Ready-0ea5e9?style=flat-square" alt="36 MCP Tools" />
+  <img src="https://img.shields.io/badge/Version-0.8.0-3b4cca?style=flat-square" alt="Version" />
+  <img src="https://img.shields.io/badge/Extra%20API%20Cost-%240-047857?style=flat-square" alt="Zero Extra API Cost" />
+  <img src="https://img.shields.io/badge/Tests-28%20Passing%20(8--Class%20Chaos)-047857?style=flat-square" alt="28 Tests Passing" />
+  <img src="https://img.shields.io/badge/Multi--Agent-Gemini%20Swarm%20%C3%97%20GPT%20Codex-3b4cca?style=flat-square" alt="Hybrid Swarm" />
+  <img src="https://img.shields.io/badge/MCP%20Tools-36%20Ready-0284c7?style=flat-square" alt="36 MCP Tools" />
   <img src="https://img.shields.io/badge/Node-%3E%3D22.5%20(node%3Asqlite)-339933?style=flat-square" alt="Node 22.5+" />
-  <img src="https://img.shields.io/badge/License-MIT-f59e0b?style=flat-square" alt="MIT License" />
+  <img src="https://img.shields.io/badge/License-MIT-b45309?style=flat-square" alt="MIT License" />
 </p>
+
+> **Why CrossCanto (交鸣)?**
+> *Cross* (counterpoint, cross-examination, independent verification) + *Canto* (polyphonic voices composing a shared work). Multi-agent intelligence shines not when models flatter each other, but when independent minds preserve their differences — turning disagreement, blind research, and sandboxed verification into rigorously verified research and software.
+>
+> *(Rebranded from `Duo-Team` to `CrossCanto` in `v0.8.0` while preserving 100% backward compatibility with existing `.duo-team/` project ledgers and MCP tool IDs.)*
 
 ---
 
@@ -52,10 +58,10 @@
 Copy and send this single prompt to Antigravity — it will verify your environment, clone the repository, build server + UI, mount the plugin, and open the workbench for you:
 
 ```text
-Please install and set up the Duo-Team plugin from https://github.com/ZhangXY-sdu/duo-team.git:
+Please install and set up the CrossCanto (交鸣, formerly Duo-Team) plugin from https://github.com/ZhangXY-sdu/duo-team.git:
 1. Check that Node.js >= 22.5.0 and OpenAI Codex CLI are installed and logged in (node -v && codex --version && codex login status); if anything is missing, tell me how to install it.
-2. Clone the repo into a clean folder (e.g. ~/Documents/duo-team) and run ./install.sh to build and mount it into ~/.gemini/config/plugins/duo-team.
-3. Verify the plugin is ready and open the Duo-Team Visual Workbench for me!
+2. Clone the repo into a clean folder (e.g. ~/Documents/crosscanto) and run ./install.sh to build and mount it into Antigravity.
+3. Verify the plugin is ready and open the CrossCanto Visual Workbench for me!
 ```
 
 ### Option B: Manual 3-Command Terminal Install
@@ -231,8 +237,9 @@ npm test            # Run all 28 automated tests (8-class Chaos Fault-Injection,
 - **Hardened Built-In Previewer**: Strict `realpath` workspace containment, sensitive file blacklist (`.env`, `*.pem`, `*.key`, `id_rsa*`), Zip Bomb entry/byte caps, 256KB bounded text reads, and script-safe SVG `<img>` rendering.
 - **Roadmap**:
   - **v0.6.0**: VerifyGuard Sandboxed Verification, Atomic Task Claiming, Lease Overlap File Locks, Event-Driven GPT→Swarm Wakeup, AI Research Experiment & Citation Ledger, Git Worktree Diff/Safe-Merge Wizard.
-  - **v0.7.0 (Current)**: Crash Recovery & Cold-Start Orphan Reconciliation, 429/0% Quota Circuit Breaker, Approval Timeout Watchdog, 8-Class Chaos Fault-Injection Suite (27/27 passing), [Real Dogfooding Case Study](./docs/case-study-dogfooding.md), [4-Domain Public Benchmark Suite & Live Results](./benchmarks/RESULTS.md), Click-to-Expand DAG & Smart Same-Folder Project Reuse.
-  - **v0.8.0 (Next)**: Cross-platform Linux/Windows verification sandboxes, full-duplex event-driven Swarm protocol & automated online DOI citation verification.
+  - **v0.7.0**: Crash Recovery & Cold-Start Orphan Reconciliation, 429/0% Quota Circuit Breaker, Approval Timeout Watchdog, 8-Class Chaos Fault-Injection Suite, [Real Dogfooding Case Study](./docs/case-study-dogfooding.md), [4-Domain Public Benchmark Suite & Live Results](./benchmarks/RESULTS.md), Click-to-Expand DAG & Smart Same-Folder Project Reuse.
+  - **v0.8.0 (Current)**: **Rebrand to CrossCanto · 交鸣 (*Different minds. Better outcomes.*) with 100% backward compatibility**, bespoke polyphonic emblem & Precision Studio × Editorial UI redesign, **Swarm-Style Interactive Flow Graph Tab (timeline replay + PNG/SVG export)**, and **Project Management Center (rename, safe delete, transactional lossless merge)** — 28/28 tests green.
+  - **v0.9.0 (Next)**: Cross-platform Linux/Windows verification sandboxes, full-duplex event-driven Swarm protocol & automated online DOI citation verification.
 
 ---
 

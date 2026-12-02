@@ -14,6 +14,33 @@ import {
 import { SwarmFlowGraph } from "./components/SwarmFlowGraph";
 import { ProjectManagerModal, type ProjectSummaryItem } from "./components/ProjectManagerModal";
 
+function CrossCantoMark() {
+  return (
+    <span className="cc-logo-emblem" aria-hidden="true">
+      <svg width="30" height="30" viewBox="0 0 128 128" fill="none">
+        <defs>
+          <linearGradient id="ccMarkBg" x1="14" y1="10" x2="114" y2="118" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#181c28" />
+            <stop offset="100%" stopColor="#0c0f17" />
+          </linearGradient>
+          <linearGradient id="ccMarkA" x1="26" y1="30" x2="88" y2="96" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#a5b4fc" />
+            <stop offset="100%" stopColor="#4338ca" />
+          </linearGradient>
+          <linearGradient id="ccMarkB" x1="102" y1="32" x2="40" y2="98" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#6ee7b7" />
+            <stop offset="100%" stopColor="#047857" />
+          </linearGradient>
+        </defs>
+        <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#ccMarkBg)" stroke="rgba(255,255,255,0.16)" strokeWidth="2.5" />
+        <path d="M 76 34 C 52 24, 28 38, 28 64 C 28 89, 50 101, 71 91 C 83 85, 90 74, 96 64" stroke="url(#ccMarkA)" strokeWidth="9.5" strokeLinecap="round" />
+        <path d="M 52 94 C 76 104, 100 90, 100 64 C 100 39, 78 27, 57 37 C 45 43, 38 54, 32 64" stroke="url(#ccMarkB)" strokeWidth="9.5" strokeLinecap="round" />
+        <circle cx="64" cy="64" r="7.5" fill="#fef3c7" stroke="#f59e0b" strokeWidth="2.6" />
+      </svg>
+    </span>
+  );
+}
+
 type TabKey = "models" | "board" | "workers" | "graph" | "feed" | "artifacts";
 type RolePresetKey = "planner" | "executor" | "reviewer";
 
@@ -900,7 +927,7 @@ export function AppView() {
   }, [tab, state?.tasks.length, state?.messages.length, state?.codex.activeThreads.length, state?.memoryItems?.length, state?.swarm?.recentRelays.length]);
 
   useEffect(() => {
-    const app = new App({ name: "Duo-Team Workbench", version: "0.7.1" }, {});
+    const app = new App({ name: "CrossCanto Workbench", version: "0.8.0" }, {});
     appRef.current = app;
 
     app.ontoolresult = (result) => {
@@ -1846,7 +1873,7 @@ export function AppView() {
       const nextPinned = sc?.pinnedFiles ?? [];
       if (caps?.updateModelContext) {
         const ctxText = nextPinned.length
-          ? `【Duo-Team 焦点文件】${nextPinned.map((f) => `${activeProject.rootPath}/${f.relPath}`).join(" , ")}`
+          ? `【CrossCanto 焦点文件】${nextPinned.map((f) => `${activeProject.rootPath}/${f.relPath}`).join(" , ")}`
           : "";
         app.updateModelContext({ content: ctxText ? [{ type: "text", text: ctxText }] : [] }).catch(() => undefined);
       }
@@ -2228,16 +2255,16 @@ export function AppView() {
   const recMap = useMemo(() => new Map((schedule?.recommendations ?? []).map((r) => [r.taskId, r])), [schedule?.recommendations]);
 
   const TABS: Array<{ key: TabKey; label: string; count?: string | number }> = [
-    { key: "models", label: "模型与策略" },
-    { key: "board", label: "智能调度看板", count: state?.tasks.length ?? 0 },
-    { key: "workers", label: "GPT 编队", count: runningCount > 0 ? `${runningCount} 运行中` : activeThreads.length },
+    { key: "models", label: "策略与模型" },
+    { key: "board", label: "调度看板", count: state?.tasks.length ?? 0 },
+    { key: "workers", label: "编队追踪", count: runningCount > 0 ? `${runningCount} 运行中` : activeThreads.length },
     {
       key: "graph",
       label: "关系图",
       count: (state?.messages.length ?? 0) + (state?.swarm?.recentRelays.length ?? 0),
     },
-    { key: "feed", label: "协作与辩论", count: state?.messages.length ?? 0 },
-    { key: "artifacts", label: "文件与备忘", count: state?.memoryItems?.length ?? 0 },
+    { key: "feed", label: "辩论与流", count: state?.messages.length ?? 0 },
+    { key: "artifacts", label: "资料与备忘", count: state?.memoryItems?.length ?? 0 },
   ];
 
   const pinnedSet = useMemo(() => new Set((state?.pinnedFiles ?? wsInspect?.pinnedFiles ?? []).map((f) => f.relPath)), [state?.pinnedFiles, wsInspect?.pinnedFiles]);
@@ -2329,24 +2356,32 @@ export function AppView() {
       <header className="header">
         <div className="header-top">
           <div className="brand-group">
-            <span className="logo-orb">DT</span>
-            <div>
-              <div className="brand-name">Duo-Team</div>
-              <div className="brand-sub">Gemini × Codex 自主协作控制面</div>
+            <div className="cc-brand-lockup">
+              <CrossCantoMark />
+              <div>
+                <div className="brand-title-row">
+                  <span className="brand-name">CrossCanto</span>
+                  <span className="brand-cn">交鸣</span>
+                </div>
+                <div className="brand-sub">和而不同 · 协作求真</div>
+              </div>
             </div>
             {state && state.projects.length > 0 && (
-              <select
-                value={activeProject?.id ?? ""}
-                onChange={(e) => refresh(e.target.value, false)}
-                aria-label="切换项目"
-                style={{ marginLeft: 4 }}
-              >
-                {state.projects.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name}{p.storageDir ? " (独立)" : ""}
-                  </option>
-                ))}
-              </select>
+              <>
+                <span className="header-divider" aria-hidden="true" />
+                <select
+                  value={activeProject?.id ?? ""}
+                  onChange={(e) => refresh(e.target.value, false)}
+                  aria-label="切换项目"
+                  style={{ maxWidth: 195 }}
+                >
+                  {state.projects.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}{p.storageDir ? " (独立)" : ""}
+                    </option>
+                  ))}
+                </select>
+              </>
             )}
             <button
               type="button"
@@ -2357,41 +2392,23 @@ export function AppView() {
                 }
                 setShowNewProjectDrawer((v) => !v);
               }}
-              title="新建完全隔离的独立项目（支持新文件夹，也支持同文件夹下按主题拆分）"
+              title="新建项目（同目录默认复用记忆；勾选独立账本可按主题隔离）"
             >
-              {showNewProjectDrawer ? "收起" : "+ 新建项目"}
+              {showNewProjectDrawer ? "收起" : "+ 新建"}
             </button>
             {state && state.projects.length > 0 && (
               <button
                 type="button"
                 className="btn sm ghost"
                 onClick={openProjectManager}
-                title="项目管理：重命名、安全删除项目、无损合并两个被拆分的项目"
+                title="项目管理中心：重命名、安全删除项目、无损合并两个项目"
               >
                 ⚙️ 管理
               </button>
             )}
           </div>
 
-          <div className="row">
-            {activeProject && (
-              <select
-                value={activeProject.mode}
-                onChange={(e) => {
-                  const next = e.target.value;
-                  updateModelConfig({ mode: next }, `已切换为「${MODE_LABELS[next]}」`);
-                  if (next === "custom") {
-                    setShowWorkflowBuilder(true);
-                    setTab("board");
-                  }
-                }}
-                aria-label="协作模式"
-              >
-                {Object.entries(MODE_LABELS).map(([k, v]) => (
-                  <option key={k} value={k}>{v}</option>
-                ))}
-              </select>
-            )}
+          <div className="row" style={{ gap: 6 }}>
             <button
               className="btn sm ghost"
               onClick={() => setAutoSync((v) => !v)}
@@ -2400,7 +2417,7 @@ export function AppView() {
               <span className={`dot ${autoSync && runningCount > 0 ? "pulse" : ""}`} style={{ color: autoSync ? "var(--emerald)" : "var(--text-faint)" }} />
               <span>{autoSync ? (runningCount > 0 ? "1.2s 实时" : "3s 自动") : "已暂停"}</span>
             </button>
-            <button className="btn sm" onClick={() => refresh(undefined, true)} disabled={loading}>
+            <button className="btn sm" onClick={() => refresh(undefined, true)} disabled={loading} title="立即同步最新状态">
               <IconRefresh spinning={loading} />
             </button>
           </div>
@@ -2450,9 +2467,31 @@ export function AppView() {
           </div>
         </div>
 
-        {/* Slim Always-Visible GPT Model Strip */}
+        {/* Slim Studio Instrument Control Strip (Mode + GPT Engine + Live Metrics) */}
         <div className="quick-strip">
           <div className="strip-group">
+            {activeProject && (
+              <>
+                <select
+                  value={activeProject.mode}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    updateModelConfig({ mode: next }, `已切换为「${MODE_LABELS[next]}」`);
+                    if (next === "custom") {
+                      setShowWorkflowBuilder(true);
+                      setTab("board");
+                    }
+                  }}
+                  aria-label="协作模式"
+                  style={{ fontWeight: 560 }}
+                >
+                  {Object.entries(MODE_LABELS).map(([k, v]) => (
+                    <option key={k} value={k}>{v}</option>
+                  ))}
+                </select>
+                <span className="header-divider" aria-hidden="true" />
+              </>
+            )}
             <span className="muted" style={{ display: "inline-flex", alignItems: "center", gap: 5, fontWeight: 600 }}>
               <IconCpu /> GPT
             </span>
@@ -2569,31 +2608,30 @@ export function AppView() {
         {/* TAB 1: MODELS & STRATEGY */}
         {tab === "models" && (
           <div key="stage-models" className="stage">
-            {/* Dual-Engine Animated Hero Bridge */}
+            {/* CrossCanto Polyphonic Resonance Bridge */}
             <div className="hero-bridge stagger" style={{ "--i": 0 } as React.CSSProperties}>
               <div className="engine-node">
                 <span className="engine-badge gemini">Ge</span>
                 <div>
                   <div style={{ fontWeight: 680, fontSize: 13 }}>Gemini · Antigravity</div>
-                  <div className="muted">主控工作台 · {subProfile?.google.label ?? "Google AI Pro"}</div>
+                  <div className="muted">声部 A（规划 · 审稿）· {subProfile?.google.label ?? "Google AI Pro"}</div>
                 </div>
               </div>
 
               <div className="bridge-beam" aria-hidden="true">
-                <svg width="100%" height="22" viewBox="0 0 180 22" preserveAspectRatio="none">
-                  <defs>
-                    <linearGradient id="beamGrad" x1="0%" y1="0%" x2="100%" y2="0%">
-                      <stop offset="0%" stopColor="#4f46e5" />
-                      <stop offset="100%" stopColor="#10b981" />
-                    </linearGradient>
-                  </defs>
-                  <line className="beam-line" x1="8" y1="11" x2="172" y2="11" />
-                  <circle cx="8" cy="11" r="3" fill="#4f46e5" />
-                  <circle cx="172" cy="11" r="3" fill="#10b981" />
+                <svg width="100%" height="26" viewBox="0 0 180 26" preserveAspectRatio="none">
+                  <path className="beam-wave-a" d="M 8 13 C 42 2, 62 2, 90 13 C 118 24, 138 24, 172 13" />
+                  <path className="beam-wave-b" d="M 8 13 C 42 24, 62 24, 90 13 C 118 2, 138 2, 172 13" />
+                  <circle cx="8" cy="13" r="3" fill="#3b4cca" />
+                  <circle cx="90" cy="13" r="4.2" fill="#fef3c7" stroke="#d97706" strokeWidth="1.8" />
+                  <circle cx="172" cy="13" r="3" fill="#047857" />
                 </svg>
-                <span className="muted" style={{ fontSize: 11 }}>
-                  {effectiveCfg.lockCodexModel ? "强制锁模协作" : "智能复杂度路由"} · {effectiveCfg.language === "zh-CN" ? "简体中文" : effectiveCfg.language ?? "简体中文"}
-                </span>
+                <div className="row" style={{ gap: 6, justifyContent: "center" }}>
+                  <span className="cc-philosophy-pill">和而不同</span>
+                  <span className="muted" style={{ fontSize: 11 }}>
+                    {effectiveCfg.lockCodexModel ? "强制锁模" : "智能路由"} · {effectiveCfg.language === "zh-CN" ? "简体中文" : effectiveCfg.language ?? "简体中文"}
+                  </span>
+                </div>
               </div>
 
               <div className="engine-node" style={{ justifyContent: "flex-end" }}>
@@ -2603,7 +2641,7 @@ export function AppView() {
                     {effectiveCfg.defaultCodexEffort ? ` · ${effectiveCfg.defaultCodexEffort}` : ""}
                   </div>
                   <div className="muted">
-                    {subProfile?.chatgpt.label ?? "ChatGPT"} · {state?.codex.connected ? `并发上限 ${effectiveCfg.maxParallelCodex ?? 4}` : "等待连接 Codex"}
+                    声部 B（执行 · 质询）· {subProfile?.chatgpt.label ?? "ChatGPT"} · {state?.codex.connected ? `并发 ${effectiveCfg.maxParallelCodex ?? 4}` : "待连接"}
                   </div>
                 </div>
                 <span className="engine-badge codex">GPT</span>
@@ -3537,7 +3575,7 @@ export function AppView() {
                     {canMessage && (
                       <div className="row" style={{ justifyContent: "center", marginTop: 6 }}>
                         {[
-                          { label: "规划执行（智能 DAG）", prompt: `请在项目「${activeProject.name}」启动 Duo-Team 规划执行模式（全程简体中文）：拆解任务 DAG 并让 Codex 挑刺评审计划，通过后用 team_auto_dispatch 并发执行并用 team_self_heal 自动验收自愈。` },
+                          { label: "规划执行（智能 DAG）", prompt: `请在项目「${activeProject.name}」启动 CrossCanto 规划执行模式（全程简体中文）：拆解任务 DAG 并让 Codex 挑刺评审计划，通过后用 team_auto_dispatch 并发执行并用 team_self_heal 自动验收自愈。` },
                           { label: "角色互换（GPT 做架构师）", prompt: `请在项目「${activeProject.name}」启动角色互换模式（全程简体中文）：让 Codex 担任首席架构师制定任务图，Gemini 评审质疑后共同分工交付。` },
                           { label: "双盲并行研究", prompt: `请在项目「${activeProject.name}」启动双盲并行研究模式（全程简体中文）：Gemini 与 Codex 同时独立研究同一资料，完成后交叉对比共识与分歧。` },
                           { label: "结构化辩论（2 轮）", prompt: `请在项目「${activeProject.name}」启动结构化辩论模式（全程简体中文）：Gemini 与 Codex 分别任正反方盲写立论，2 轮质证反驳后给出证据裁决。` },

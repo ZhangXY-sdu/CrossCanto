@@ -1,7 +1,7 @@
 {
   "name": "duo-team",
-  "version": "0.7.1",
-  "description": "Subscription-native Multi-Gemini (Antigravity / Swarm) + Multi-GPT (OpenAI Codex CLI) collaboration workbench with sandboxed VerifyGuard, atomic DAG dispatch, lease file locks, event-driven Swarm bridge, AI Research Experiment & Citation Ledger, Git Worktree Diff/Merge Wizard, and built-in PPTX/DOCX/PDF/LaTeX/Image previewer.",
+  "version": "0.8.0",
+  "description": "CrossCanto (交鸣 · formerly Duo-Team): Different minds. Better outcomes. Open-source, subscription-native multi-agent workbench for research and engineering with interactive Swarm Flow Graph, sandboxed VerifyGuard, atomic DAG dispatch, AI Research Ledger, Git Worktree Safe Merge, and lossless Project Manager.",
   "author": "ZhangXY-sdu",
   "homepage": "https://github.com/ZhangXY-sdu/duo-team#readme",
   "repository": {

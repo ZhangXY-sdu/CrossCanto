@@ -938,7 +938,7 @@ export function SwarmFlowGraph({
         const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
         a.href = url;
-        a.download = `duo-team-graph-${projectName.replace(/\s+/g, "_")}.svg`;
+        a.download = `crosscanto-graph-${projectName.replace(/\s+/g, "_")}.svg`;
         a.click();
         window.setTimeout(() => URL.revokeObjectURL(url), 1000);
         setExportNote("已导出 SVG 关系图");
@@ -961,7 +961,7 @@ export function SwarmFlowGraph({
           const pngUrl = canvas.toDataURL("image/png");
           const a = document.createElement("a");
           a.href = pngUrl;
-          a.download = `duo-team-graph-${projectName.replace(/\s+/g, "_")}.png`;
+          a.download = `crosscanto-graph-${projectName.replace(/\s+/g, "_")}.png`;
           a.click();
           setExportNote("已导出高清 PNG 关系图");
           window.setTimeout(() => setExportNote(""), 2500);
@@ -1242,15 +1242,15 @@ export function SwarmFlowGraph({
               const fromNode = nodes.find((n) => n.id === edge.fromId);
               const activeStroke =
                 fromNode?.engine === "codex"
-                  ? "#059669"
+                  ? "#047857"
                   : fromNode?.engine === "human"
-                    ? "#d97706"
-                    : "#4f46e5";
+                    ? "#b45309"
+                    : "#3b4cca";
               const baseStroke = edge.isStructural
                 ? "rgba(100,116,139,0.28)"
                 : edge.isBroadcast
-                  ? "rgba(79,70,229,0.48)"
-                  : "#1e293b";
+                  ? "rgba(59,76,202,0.48)"
+                  : "#181c28";
               const stroke = isCurrent ? activeStroke : isSelectedEdge ? activeStroke : baseStroke;
               const strokeWidth = edge.isStructural
                 ? 1.4
@@ -1317,10 +1317,10 @@ export function SwarmFlowGraph({
 
               const accent =
                 node.engine === "codex"
-                  ? "#059669"
+                  ? "#047857"
                   : node.engine === "human"
-                    ? "#d97706"
-                    : "#4f46e5";
+                    ? "#b45309"
+                    : "#3b4cca";
               const icon =
                 node.isCoordinator
                   ? "🧠"

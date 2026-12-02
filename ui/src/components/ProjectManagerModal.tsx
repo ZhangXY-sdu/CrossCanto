@@ -87,11 +87,11 @@ export function ProjectManagerModal({
   const tgtProj = summaries.find((s) => s.id === targetId) ?? null;
 
   return (
-    <div className="preview-backdrop" onClick={onClose} role="dialog" aria-modal="true" aria-label="项目管理中心">
-      <div className="preview-modal pm-modal" onClick={(e) => e.stopPropagation()}>
-        <div className="preview-header">
+    <div className="preview-backdrop" onClick={onClose} role="dialog" aria-modal="true" aria-label="CrossCanto 项目管理中心">
+      <div className="preview-sheet pm-modal" onClick={(e) => e.stopPropagation()}>
+        <div className="preview-head">
           <div className="row" style={{ gap: 8 }}>
-            <strong style={{ fontSize: 14 }}>⚙️ 项目管理中心</strong>
+            <strong style={{ fontSize: 14 }}>⚙️ CrossCanto 项目管理中心</strong>
             <span className="pill todo">共 {summaries.length} 个项目</span>
           </div>
           <div className="row" style={{ gap: 6 }}>
@@ -249,7 +249,7 @@ export function ProjectManagerModal({
                             </button>
                             <button
                               type="button"
-                              className="btn sm danger"
+                              className="btn sm danger solid"
                               disabled={loading || ((p.runningThreadCount ?? 0) > 0 && !forceInterrupt)}
                               onClick={() =>
                                 onDelete(p.id, {

@@ -312,7 +312,7 @@ export function createDuoTeamServer(options: {
 
   const server = new McpServer({
     name: "duo-team",
-    version: "0.7.1",
+    version: "0.8.0",
   });
 
   // 1. Native MCP App HTML resource
@@ -320,8 +320,8 @@ export function createDuoTeamServer(options: {
     "duo-team-workbench",
     APP_URI,
     {
-      title: "Duo-Team Visual Workbench",
-      description: "Embedded Gemini + GPT multi-agent task board, model controls, debate view, Codex monitor, and verification panel.",
+      title: "CrossCanto · 交鸣 Visual Workbench",
+      description: "CrossCanto (formerly Duo-Team): Different minds. Better outcomes. Embedded Multi-Gemini × Multi-GPT workbench with DAG scheduler, interactive Flow Graph, AI Research Ledger, Git Worktree Safe Merge, and Project Manager.",
       mimeType: "text/html;profile=mcp-app",
       _meta: { ui: { prefersBorder: false } },
     },
@@ -491,9 +491,9 @@ export function createDuoTeamServer(options: {
   server.registerTool(
     "open_workbench",
     {
-      title: "Duo-Team Workbench",
+      title: "CrossCanto · 交鸣 Workbench",
       description:
-        "Open or refresh the interactive Duo-Team visual workbench (task board/DAG, GPT model & reasoning effort controls, Gemini+GPT debate feed, live Codex worker control, shared memory, and Codex quota).",
+        "Open or refresh the interactive CrossCanto (交鸣, formerly Duo-Team) visual workbench: task board/DAG, Swarm-style Flow Graph, GPT model & reasoning controls, debate feed, live Codex squad monitor, AI Research Ledger, Project Manager, shared memory, and subscription quota.",
       inputSchema: {
         project: z.string().optional().describe("Optional project ID or workspace absolute path."),
         tab: z.enum(["board", "feed", "workers", "models", "artifacts", "graph"]).optional().describe("Initial UI tab to focus."),
@@ -503,8 +503,8 @@ export function createDuoTeamServer(options: {
         ui: { resourceUri: APP_URI },
         "com.google.antigravity/ui": {
           entrypoints: [
-            { type: "aux_pane", title: "Duo-Team" },
-            { type: "global", title: "Duo-Team" },
+            { type: "aux_pane", title: "CrossCanto · 交鸣" },
+            { type: "global", title: "CrossCanto · 交鸣" },
           ],
         },
       },
@@ -514,8 +514,8 @@ export function createDuoTeamServer(options: {
       const cfg = ledger.resolveCodexConfig({ projectId: payload.activeProject?.id });
       const modelNote = cfg.model ? ` · GPT模型: ${cfg.model}${cfg.effort ? ` (${cfg.effort})` : ""}${cfg.enforcedByUserLock ? " [已锁定]" : ""}` : "";
       const summary = payload.activeProject
-        ? `Duo-Team 工作台已打开 · 项目「${payload.activeProject.name}」(${payload.activeProject.mode})${modelNote} · ${payload.tasks.length} 个任务 · ${payload.codex.activeThreads.length} 个活跃 Codex 线程`
-        : `Duo-Team 工作台已打开${modelNote}（尚未绑定项目，可在界面或对话中初始化项目目录）。`;
+        ? `CrossCanto（交鸣）工作台已打开 · 项目「${payload.activeProject.name}」(${payload.activeProject.mode})${modelNote} · ${payload.tasks.length} 个任务 · ${payload.codex.activeThreads.length} 个活跃 Codex 线程`
+        : `CrossCanto（交鸣）工作台已打开${modelNote}（尚未绑定项目，可在界面或对话中初始化项目目录）。`;
       return {
         content: [{ type: "text", text: summary }],
         structuredContent: { ...payload, initialTab: tab ?? "board" },
