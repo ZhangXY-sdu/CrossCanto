@@ -95,6 +95,9 @@ export interface ThreadSnapshot {
   projectId: string | null;
   role: string;
   taskId: string | null;
+  claimToken?: string | null;
+  interruptedByUser?: boolean;
+  rateLimited?: boolean;
   cwd: string;
   model: string | null;
   effort: string | null;
@@ -121,6 +124,8 @@ export interface SpawnTaskOptions {
   projectId?: string | null;
   role?: string;
   taskId?: string;
+  claimToken?: string | null;
+  interruptedByUser?: boolean;
   model?: string;
   effort?: string;
   sandbox?: SandboxModeType;
@@ -152,6 +157,14 @@ interface PendingRpc {
 interface InternalThread extends ThreadSnapshot {
   loadedInProcess: boolean;
   activityDetails: Map<string, ActivityDetailRecord>;
+}
+
+interface ApprovalTimeoutEvent {
+  approvalId: string;
+  threadId: string;
+  taskId: string | null;
+  claimToken: string | null;
+  summary: string;
 }
 
 export interface CodexBridgeOptions {
@@ -191,6 +204,14 @@ function capHeadTail(text: string, maxChars: number): { text: string; omittedByt
 
 function nowIso(): string {
   return new Date().toISOString();
+}
+
+export function isRateLimitError(error: unknown): boolean {
+  const pattern = /429|rate.?limit|quota|usage.?limit|insufficient/i;
+  if (error instanceof Error) {
+    return pattern.test(error.message) || (error.cause ? isRateLimitError(error.cause) : false);
+  }
+  return error != null && pattern.test(typeof error === "string" ? error : JSON.stringify(error));
 }
 
 function buildCleanEnv(baseEnv?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
@@ -239,6 +260,8 @@ export class CodexAppServerBridge {
   private pendingRpcs = new Map<number, PendingRpc>();
   private threads = new Map<string, InternalThread>();
   private approvals = new Map<string, PendingApproval>();
+  private approvalTimers = new Map<string, NodeJS.Timeout>();
+  private approvalTimeoutListeners = new Set<(event: ApprovalTimeoutEvent) => void>();
   private waiters = new Set<() => void>();
   private threadListeners = new Set<(snapshot: ThreadSnapshot) => void>();
   private stderrTail: string[] = [];
@@ -248,6 +271,7 @@ export class CodexAppServerBridge {
   private readonly args: string[];
   private readonly customEnv?: NodeJS.ProcessEnv;
   private readonly rpcTimeoutMs: number;
+  private readonly approvalTimeoutMs: number;
   private readonly onThreadUpdate?: (snapshot: ThreadSnapshot) => void;
 
   constructor(options: CodexBridgeOptions = {}) {
@@ -255,6 +279,10 @@ export class CodexAppServerBridge {
     this.args = options.args ?? ["app-server", "--listen", "stdio://"];
     this.customEnv = options.env;
     this.rpcTimeoutMs = options.rpcTimeoutMs ?? 30_000;
+    const approvalTimeout = Number(options.env?.DUO_TEAM_APPROVAL_TIMEOUT_MS ?? process.env.DUO_TEAM_APPROVAL_TIMEOUT_MS ?? 600_000);
+    this.approvalTimeoutMs = Number.isFinite(approvalTimeout)
+      ? Math.max(50, Math.min(2_147_483_647, approvalTimeout))
+      : 600_000;
     this.onThreadUpdate = options.onThreadUpdate;
   }
 
@@ -315,17 +343,7 @@ export class CodexAppServerBridge {
       this.rl?.close();
       this.rl = null;
       this.initialized = false;
-      for (const t of this.threads.values()) {
-        t.loadedInProcess = false;
-        if (t.status === "running" || t.status === "waiting_approval") {
-          t.status = "interrupted";
-          t.activeTurnId = null;
-          t.lastError = reason;
-          t.updatedAt = nowIso();
-          this.emitThreadUpdate(t);
-        }
-      }
-      this.approvals.clear();
+      this.invalidateThreads(reason);
       this.rejectAllPending(new Error(reason));
       this.notifyWaiters();
     });
@@ -336,6 +354,7 @@ export class CodexAppServerBridge {
       this.rl?.close();
       this.rl = null;
       this.initialized = false;
+      this.invalidateThreads(err.message);
       this.rejectAllPending(err);
       this.notifyWaiters();
     });
@@ -378,7 +397,7 @@ export class CodexAppServerBridge {
     this.rl?.close();
     this.rl = null;
     this.initialized = false;
-    this.approvals.clear();
+    this.invalidateThreads(reason);
     this.rejectAllPending(new Error(reason));
     if (child && child.exitCode === null) {
       try {
@@ -395,6 +414,21 @@ export class CodexAppServerBridge {
       } catch {
         // ignore
       }
+    }
+  }
+
+  private invalidateThreads(reason: string): void {
+    for (const id of this.approvals.keys()) this.removeApproval(id);
+    for (const thread of this.threads.values()) {
+      thread.loadedInProcess = false;
+      thread.pendingApprovals = [];
+      if (thread.status !== "running" && thread.status !== "waiting_approval") continue;
+      thread.status = "interrupted";
+      thread.interruptedByUser = false;
+      thread.activeTurnId = null;
+      thread.lastError = reason;
+      thread.updatedAt = nowIso();
+      this.emitThreadUpdate(thread);
     }
   }
 
@@ -475,7 +509,7 @@ export class CodexAppServerBridge {
       if (msg.error) {
         const errObj = msg.error as { message?: string; code?: number; data?: unknown };
         pending.reject(
-          new Error(`Codex RPC error (${pending.method}, code=${errObj.code ?? "?"}): ${errObj.message ?? JSON.stringify(errObj)}`)
+          new Error(`Codex RPC error (${pending.method}, code=${errObj.code ?? "?"}): ${errObj.message ?? JSON.stringify(errObj)}`, { cause: errObj })
         );
       } else {
         pending.resolve(msg.result);
@@ -522,7 +556,9 @@ export class CodexAppServerBridge {
       };
       this.approvals.set(approval.id, approval);
       const thread = this.threads.get(threadId);
+      this.approvalTimers.set(approval.id, setTimeout(() => this.expireApproval(approval), this.approvalTimeoutMs).unref());
       if (thread) {
+        thread.activeTurnId ??= turnId;
         thread.status = "waiting_approval";
         thread.pendingApprovals.push(approval);
         thread.updatedAt = nowIso();
@@ -550,6 +586,41 @@ export class CodexAppServerBridge {
     }
   }
 
+  private removeApproval(approvalId: string): void {
+    this.approvals.delete(approvalId);
+    clearTimeout(this.approvalTimers.get(approvalId));
+    this.approvalTimers.delete(approvalId);
+  }
+
+  private clearThreadApprovals(thread: InternalThread): void {
+    for (const approval of thread.pendingApprovals) this.removeApproval(approval.id);
+    thread.pendingApprovals = [];
+  }
+
+  private expireApproval(approval: PendingApproval): void {
+    if (this.approvals.get(approval.id) !== approval) return;
+    const thread = this.threads.get(approval.threadId);
+    for (const listener of this.approvalTimeoutListeners) {
+      try {
+        listener({
+          approvalId: approval.id,
+          threadId: approval.threadId,
+          taskId: thread?.taskId ?? null,
+          claimToken: thread?.claimToken ?? null,
+          summary: approval.summary,
+        });
+      } catch (err) {
+        this.stderrTail.push(`[approvalTimeout] ${err instanceof Error ? err.message : String(err)}`);
+        if (this.stderrTail.length > 50) this.stderrTail.shift();
+      }
+    }
+    // Stop the turn and cancel its pending requests so a late approval cannot revive it.
+    if (thread) void this.interruptThread(thread, false).catch(() => undefined);
+    for (const pending of thread ? [...thread.pendingApprovals] : [approval]) {
+      void this.resolveApproval(pending.id, "cancel").catch(() => this.removeApproval(pending.id));
+    }
+  }
+
   private handleNotification(method: string, params: Record<string, unknown>): void {
     if (method === "account/rateLimits/updated") {
       this.latestRateLimits = params.rateLimits ?? params;
@@ -566,7 +637,7 @@ export class CodexAppServerBridge {
       case "turn/started": {
         const turn = (params.turn ?? {}) as Record<string, unknown>;
         thread.activeTurnId = typeof turn.id === "string" ? turn.id : thread.activeTurnId;
-        thread.status = "running";
+        thread.status = thread.pendingApprovals.length ? "waiting_approval" : "running";
         thread.lastError = null;
         thread.latestOutput = "";
         thread.reasoningSummary = "";
@@ -928,10 +999,13 @@ export class CodexAppServerBridge {
         const turnStatus = String(turn.status ?? "completed");
         thread.activeTurnId = null;
         thread.lastTurnStatus = turnStatus;
-        if (turnStatus === "failed") {
+        const errObj = turn.error as Record<string, unknown> | string | null | undefined;
+        thread.rateLimited = isRateLimitError(errObj);
+        if (turnStatus === "failed" || thread.rateLimited) {
           thread.status = "failed";
-          const errObj = turn.error as Record<string, unknown> | null | undefined;
-          thread.lastError = errObj ? String(errObj.message ?? JSON.stringify(errObj)) : "Turn failed";
+          thread.lastError = typeof errObj === "string"
+            ? errObj
+            : errObj ? String(errObj.message ?? JSON.stringify(errObj)) : "Turn failed";
         } else if (turnStatus === "interrupted") {
           thread.status = "interrupted";
         } else {
@@ -948,8 +1022,7 @@ export class CodexAppServerBridge {
           }
         }
         // Clear stale approvals for this thread
-        for (const a of thread.pendingApprovals) this.approvals.delete(a.id);
-        thread.pendingApprovals = [];
+        this.clearThreadApprovals(thread);
         thread.updatedAt = ts;
         this.emitThreadUpdate(thread);
         this.notifyWaiters();
@@ -1056,6 +1129,9 @@ export class CodexAppServerBridge {
       projectId: t.projectId,
       role: t.role,
       taskId: t.taskId,
+      claimToken: t.claimToken,
+      interruptedByUser: t.interruptedByUser,
+      rateLimited: t.rateLimited,
       cwd: t.cwd,
       model: t.model,
       effort: t.effort,
@@ -1082,6 +1158,11 @@ export class CodexAppServerBridge {
     return () => {
       this.threadListeners.delete(fn);
     };
+  }
+
+  public addApprovalTimeoutListener(listener: (event: ApprovalTimeoutEvent) => void): () => void {
+    this.approvalTimeoutListeners.add(listener);
+    return () => { this.approvalTimeoutListeners.delete(listener); };
   }
 
   private emitThreadUpdate(t: InternalThread): void {
@@ -1114,6 +1195,37 @@ export class CodexAppServerBridge {
     return t ? this.toSnapshot(t) : null;
   }
 
+  private async startTurn(thread: InternalThread, params: Record<string, unknown>, spawning = false): Promise<void> {
+    let result: { turn?: { id?: string; status?: string; error?: unknown } };
+    try {
+      result = await this.request("turn/start", { threadId: thread.threadId, ...params });
+    } catch (err) {
+      if (thread.status === "running" || thread.status === "waiting_approval") {
+        thread.rateLimited = isRateLimitError(err);
+        // With no confirmed turn, the dispatcher rolls back startup failures.
+        if (spawning && !thread.activeTurnId && !thread.rateLimited) {
+          thread.claimToken = null;
+        }
+        thread.status = "failed";
+        thread.activeTurnId = null;
+        thread.lastError = err instanceof Error ? err.message : String(err);
+        this.clearThreadApprovals(thread);
+        thread.updatedAt = nowIso();
+        this.emitThreadUpdate(thread);
+      }
+      throw err;
+    }
+
+    if (thread.status !== "running" && thread.status !== "waiting_approval") return;
+    const turn = result?.turn;
+    if (turn?.status === "failed" || isRateLimitError(turn?.error)) {
+      this.handleNotification("turn/completed", { threadId: thread.threadId, turn });
+      return;
+    }
+    if (turn?.id) thread.activeTurnId ??= turn.id;
+    this.emitThreadUpdate(thread);
+  }
+
   public listPendingApprovals(): PendingApproval[] {
     return [...this.approvals.values()];
   }
@@ -1127,10 +1239,12 @@ export class CodexAppServerBridge {
     activeThreads: ThreadSnapshot[];
     pendingApprovals: PendingApproval[];
     errors: string[];
+    rateLimitReadRejected?: boolean;
   }> {
     const errors: string[] = [];
     let account: unknown = null;
     let rateLimits: unknown = this.latestRateLimits;
+    let rateLimitReadRejected = false;
     const models: unknown[] = [];
 
     try {
@@ -1172,7 +1286,12 @@ export class CodexAppServerBridge {
           rateLimits = res;
           this.latestRateLimits = res;
         })
-        .catch((err) => { errors.push(`account/rateLimits/read: ${err instanceof Error ? err.message : String(err)}`); }),
+        .catch((err) => {
+          // Exclude the RPC method name itself from limit detection.
+          const quotaError = err instanceof Error ? err.cause ?? err.message.replace("account/rateLimits/read", "") : err;
+          rateLimitReadRejected = isRateLimitError(quotaError);
+          errors.push(`account/rateLimits/read: ${err instanceof Error ? err.message : String(err)}`);
+        }),
       fetchAllModels().catch((err) => {
         errors.push(`model/list: ${err instanceof Error ? err.message : String(err)}`);
       }),
@@ -1187,6 +1306,7 @@ export class CodexAppServerBridge {
       activeThreads: this.listThreads(),
       pendingApprovals: this.listPendingApprovals(),
       errors,
+      rateLimitReadRejected,
     };
   }
 
@@ -1215,6 +1335,8 @@ export class CodexAppServerBridge {
       projectId: opts.projectId ?? null,
       role: opts.role ?? "Codex Worker",
       taskId: opts.taskId ?? null,
+      claimToken: opts.claimToken,
+      interruptedByUser: opts.interruptedByUser,
       cwd: startRes.cwd ?? opts.cwd,
       model: startRes.model ?? opts.model ?? null,
       effort: opts.effort ?? startRes.reasoningEffort ?? null,
@@ -1239,29 +1361,14 @@ export class CodexAppServerBridge {
     this.threads.set(threadId, internal);
     this.emitThreadUpdate(internal);
 
-    try {
-      const turnRes = await this.request<{ turn?: { id?: string } }>("turn/start", {
-        threadId,
-        cwd: opts.cwd,
-        model: opts.model ?? null,
-        effort: opts.effort ?? null,
-        approvalPolicy,
-        approvalsReviewer,
-        input: [{ type: "text", text: opts.prompt, text_elements: [] }],
-      });
-      if (turnRes?.turn?.id && internal.status === "running" && !internal.activeTurnId) {
-        internal.activeTurnId = turnRes.turn.id;
-      }
-      this.emitThreadUpdate(internal);
-    } catch (err) {
-      internal.status = "failed";
-      internal.activeTurnId = null;
-      internal.lastError = err instanceof Error ? err.message : String(err);
-      internal.updatedAt = nowIso();
-      this.emitThreadUpdate(internal);
-      this.notifyWaiters();
-      throw err;
-    }
+    await this.startTurn(internal, {
+      cwd: opts.cwd,
+      model: opts.model ?? null,
+      effort: opts.effort ?? null,
+      approvalPolicy,
+      approvalsReviewer,
+      input: [{ type: "text", text: opts.prompt, text_elements: [] }],
+    }, true);
 
     if (opts.async) {
       return this.toSnapshot(internal);
@@ -1345,33 +1452,20 @@ export class CodexAppServerBridge {
     }
 
     internal.status = "running";
+    internal.interruptedByUser = undefined;
+    internal.rateLimited = undefined;
     internal.lastError = null;
     internal.latestOutput = "";
     internal.reasoningSummary = "";
     internal.updatedAt = nowIso();
     this.emitThreadUpdate(internal);
 
-    try {
-      const turnRes = await this.request<{ turn?: { id?: string } }>("turn/start", {
-        threadId,
-        cwd: opts.cwd ?? internal.cwd,
-        model: opts.model ?? internal.model ?? null,
-        effort: opts.effort ?? internal.effort ?? null,
-        input: [{ type: "text", text: opts.text, text_elements: [] }],
-      });
-      if (turnRes?.turn?.id && internal.status === "running" && !internal.activeTurnId) {
-        internal.activeTurnId = turnRes.turn.id;
-      }
-      this.emitThreadUpdate(internal);
-    } catch (err) {
-      internal.status = "failed";
-      internal.activeTurnId = null;
-      internal.lastError = err instanceof Error ? err.message : String(err);
-      internal.updatedAt = nowIso();
-      this.emitThreadUpdate(internal);
-      this.notifyWaiters();
-      throw err;
-    }
+    await this.startTurn(internal, {
+      cwd: opts.cwd ?? internal.cwd,
+      model: opts.model ?? internal.model ?? null,
+      effort: opts.effort ?? internal.effort ?? null,
+      input: [{ type: "text", text: opts.text, text_elements: [] }],
+    });
 
     if (opts.async) {
       return this.toSnapshot(internal);
@@ -1447,11 +1541,25 @@ export class CodexAppServerBridge {
   public async interrupt(threadId: string): Promise<ThreadSnapshot | null> {
     const internal = this.threads.get(threadId);
     if (!internal) return null;
-    if (internal.activeTurnId && this.isConnected()) {
-      await this.request("turn/interrupt", { threadId, turnId: internal.activeTurnId });
+    return this.interruptThread(internal, true);
+  }
+
+  private async interruptThread(internal: InternalThread, interruptedByUser: boolean): Promise<ThreadSnapshot> {
+    const previous = internal.interruptedByUser;
+    const turnId = internal.activeTurnId;
+    internal.interruptedByUser = interruptedByUser;
+    if (turnId && this.isConnected()) {
+      try {
+        await this.requestRaw("turn/interrupt", { threadId: internal.threadId, turnId });
+      } catch (err) {
+        if (internal.activeTurnId === turnId) internal.interruptedByUser = previous;
+        throw err;
+      }
+      if (internal.status !== "running" && internal.status !== "waiting_approval") return this.toSnapshot(internal);
     }
     internal.status = "interrupted";
     internal.activeTurnId = null;
+    this.clearThreadApprovals(internal);
     internal.updatedAt = nowIso();
     this.emitThreadUpdate(internal);
     this.notifyWaiters();
@@ -1505,7 +1613,7 @@ export class CodexAppServerBridge {
       id: approval.requestId,
       result: payload,
     });
-    this.approvals.delete(approvalId);
+    this.removeApproval(approvalId);
 
     const thread = this.threads.get(approval.threadId);
     if (thread) {

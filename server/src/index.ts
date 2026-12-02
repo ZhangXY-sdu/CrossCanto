@@ -1,6 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -8,6 +9,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   CodexAppServerBridge,
+  isRateLimitError,
   type ApprovalDecision,
   type ApprovalPolicyMode,
   type SandboxModeType,
@@ -49,6 +51,7 @@ import { formatSwarmBoardDigest, syncSwarmOverviewPlan, type SwarmMemberStatus }
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_URI = "ui://duo-team/workbench.html";
+const CODEX_RATE_LIMIT_REASON = "Codex 账户触发限流或额度耗尽，已暂停自动派发。";
 // Dynamic string validation so future GPT reasoning tiers work without code updates
 const EFFORT_SCHEMA = z.string().trim().min(1).max(32);
 const ROLE_MODELS_SCHEMA = z
@@ -151,17 +154,59 @@ export function createDuoTeamServer(options: {
   const lastRunPersistAt = new Map<string, number>();
   const lastRunStatus = new Map<string, string>();
   const projectEventSeq = new Map<string, number>();
+  const serverInstanceId = `srv-${randomUUID().slice(0, 8)}`;
+  const inFlightTaskIds = new Set<string>();
   let inFlightSpawns = 0;
+  let quotaCircuitOpenUntil = 0;
+  let quotaCircuitReason = "";
 
   // Cache live Codex account/models/rateLimits for 60s so opening the workbench shows real models immediately
   let codexStatusCache: { at: number; data: Awaited<ReturnType<CodexAppServerBridge["getStatus"]>> } | null = null;
   let toolchainCache: ReturnType<typeof probeLocalToolchain> | null = null;
 
+  function openQuotaCircuit(reason: string, until = Date.now() + 60_000) {
+    quotaCircuitOpenUntil = Math.max(quotaCircuitOpenUntil, until);
+    quotaCircuitReason = reason;
+    codexStatusCache = null;
+  }
+
+  function quotaRejected(reason: string) {
+    return {
+      content: [{ type: "text" as const, text: reason }],
+      structuredContent: { dispatched: [], failed: [], quotaExhausted: true, reason },
+    };
+  }
+
+  function recoverThreadTask(
+    pid: string, taskId: string, claimToken: string,
+    opts: Parameters<TeamLedger["recoverTaskFromThreadFailure"]>[3]
+  ) {
+    const result = ledger.recoverTaskFromThreadFailure(pid, taskId, claimToken, opts);
+    if (!result.recovered) return;
+    ledger.postMessage(pid, {
+      taskId,
+      fromAgent: "Scheduler (智能调度)",
+      toAgent: "Team",
+      kind: "system",
+      content: `任务 ${taskId}${opts.reason}，${result.nextStatus === "rework" ? "已转入返工" : "等待人工处理"}。`,
+    });
+  }
+
   const handleThreadUpdate = (snap: ThreadSnapshot) => {
+    if (snap.rateLimited) openQuotaCircuit(CODEX_RATE_LIMIT_REASON);
     const pid = snap.projectId ?? threadProjectMap.get(snap.threadId);
     if (!pid) return;
     threadProjectMap.set(snap.threadId, pid);
     ledger.bumpRevision(pid);
+
+    if (snap.taskId && snap.claimToken && (snap.status === "interrupted" || snap.status === "failed")) {
+      recoverThreadTask(pid, snap.taskId, snap.claimToken, {
+        reason: snap.rateLimited ? "触发 Codex 额度熔断" : snap.interruptedByUser ? "已被人工中断" : "的 Codex 执行异常退出",
+        interruptedByUser: snap.interruptedByUser,
+        rateLimited: snap.rateLimited,
+        incrementRework: !snap.interruptedByUser && !snap.rateLimited,
+      });
+    }
 
     // Throttle SQLite run persistence to 1200ms per thread, flushing immediately on status transitions
     const now = Date.now();
@@ -218,6 +263,35 @@ export function createDuoTeamServer(options: {
 
   const bridge = options.bridge ?? new CodexAppServerBridge();
   bridge.addThreadListener(handleThreadUpdate);
+  bridge.addApprovalTimeoutListener(({ approvalId, threadId, taskId, claimToken, summary }) => {
+    const pid = bridge.getThread(threadId)?.projectId ?? threadProjectMap.get(threadId);
+    if (!pid || !taskId || !claimToken) return;
+    recoverThreadTask(pid, taskId, claimToken, { reason: `审批超时（${approvalId}，${summary}）`, approvalTimedOut: true });
+  });
+
+  function activeThreads() {
+    return bridge.listThreads().filter((thread) => thread.status === "running" || thread.status === "waiting_approval");
+  }
+
+  function reconcileProject(pid: string) {
+    const projectKey = `${pid}:`;
+    const recovered = ledger.reconcileOrphanedTasks(pid, {
+      serverInstanceId,
+      liveThreadIds: activeThreads().map((thread) => thread.threadId),
+      inFlightTaskIds: [...inFlightTaskIds]
+        .filter((key) => key.startsWith(projectKey))
+        .map((key) => key.slice(projectKey.length, key.lastIndexOf(":"))),
+    });
+    if (recovered.length === 0) return;
+    ledger.postMessage(pid, {
+      fromAgent: "Scheduler (冷启对账)",
+      toAgent: "Team",
+      kind: "system",
+      content: `对账恢复 ${recovered.length} 个任务：${recovered.map((task) => task.id).join("、")}。`,
+    });
+  }
+
+  for (const project of ledger.listProjects()) reconcileProject(project.id);
 
   async function getLiveCodexStatus(forceRefresh = false) {
     const now = Date.now();
@@ -230,7 +304,7 @@ export function createDuoTeamServer(options: {
       };
     }
     const fresh = await bridge.getStatus();
-    if (fresh.connected) {
+    if (fresh.connected && quotaCircuitOpenUntil <= now) {
       codexStatusCache = { at: now, data: fresh };
     }
     return fresh;
@@ -262,7 +336,7 @@ export function createDuoTeamServer(options: {
     })
   );
 
-  async function buildDashboardPayload(projectIdOrPath?: string, forceRefreshCodex = false) {
+  async function buildDashboardPayload(projectIdOrPath?: string, forceRefreshCodex = false, reconcileTasks = false) {
     const projects = ledger.listProjects();
     let activeProject = projectIdOrPath ? ledger.getProject(projectIdOrPath) : null;
     if (!activeProject && projectIdOrPath && fs.existsSync(projectIdOrPath) && fs.statSync(projectIdOrPath).isDirectory()) {
@@ -271,6 +345,7 @@ export function createDuoTeamServer(options: {
     if (!activeProject && projects.length > 0) {
       activeProject = projects[0];
     }
+    if (activeProject && reconcileTasks) reconcileProject(activeProject.id);
 
     const codexStatus = await getLiveCodexStatus(forceRefreshCodex).catch((err) => ({
       connected: false,
@@ -280,6 +355,7 @@ export function createDuoTeamServer(options: {
       activeThreads: bridge.listThreads(),
       pendingApprovals: bridge.listPendingApprovals(),
       errors: [err instanceof Error ? err.message : String(err)],
+      rateLimitReadRejected: false,
     }));
 
     const globalSettings = ledger.getGlobalSettings();
@@ -1317,7 +1393,7 @@ export function createDuoTeamServer(options: {
       _meta: { ui: { visibility: ["model", "app"] } },
     },
     async ({ project }) => {
-      const payload = await buildDashboardPayload(project, false);
+      const payload = await buildDashboardPayload(project, false, true);
       return {
         content: [{ type: "text", text: summarizeText(payload.schedule) }],
         structuredContent: payload.schedule as unknown as Record<string, unknown>,
@@ -1341,14 +1417,31 @@ export function createDuoTeamServer(options: {
     async ({ project, useWorktreeForGit, limit }) => {
       const pid = resolveProjectId(ledger, project);
       const proj = ledger.getProject(pid)!;
-      const payload = await buildDashboardPayload(pid, false);
+      reconcileProject(pid);
+      if (quotaCircuitOpenUntil > Date.now()) return quotaRejected(quotaCircuitReason);
+
+      const payload = await buildDashboardPayload(pid, true);
+      if (quotaCircuitOpenUntil > Date.now()) return quotaRejected(quotaCircuitReason);
+      if (payload.codex.rateLimitReadRejected) {
+        openQuotaCircuit(CODEX_RATE_LIMIT_REASON);
+        return quotaRejected(quotaCircuitReason);
+      }
+      const quota = payload.subscriptionProfile.chatgpt.quota;
+      if (quota.ordinaryUsageAllowed === false || quota.effectiveRemainingPercent === 0) {
+        const now = Date.now();
+        const resetsAt = Math.max(0, ...[quota.primary, quota.secondary]
+          .filter((window) => window?.remainingPercent === 0)
+          .map((window) => (window?.resetsAt ?? 0) * 1000));
+        openQuotaCircuit("Codex 账户额度已耗尽，已暂停自动派发。", resetsAt > now ? resetsAt : now + 60_000);
+        return quotaRejected(quotaCircuitReason);
+      }
       const schedule = payload.schedule;
 
       if (schedule.cycles.length > 0) {
         throw new Error(`存在依赖死锁环（${schedule.cycles.map((c) => c.join("→")).join("; ")}），请先修复任务依赖再调度。`);
       }
 
-      const runningNow = bridge.listThreads().filter((t) => t.status === "running" || t.status === "waiting_approval").length;
+      const runningNow = activeThreads().length;
       const slotsAvailable = Math.max(0, proj.maxParallelCodex - runningNow - inFlightSpawns);
       const maxBatch = Math.min(slotsAvailable, limit ?? slotsAvailable);
 
@@ -1371,11 +1464,17 @@ export function createDuoTeamServer(options: {
         throw new Error(`已达到最大并行 Subagent 上限（当前运行 ${runningNow + inFlightSpawns}/${proj.maxParallelCodex}）。请等待完成或在工作台调大并行上限。`);
       }
 
+      const recMap = new Map(schedule.recommendations.map((r) => [r.taskId, r]));
+      const pinnedMemories = ledger.searchMemoryItems(pid, { pinnedOnly: true, limit: 12 });
+      const pinnedFiles = ledger.listPinnedFiles(pid);
+      const projectMap = buildSmartProjectMap(proj.rootPath, 1800);
+      const memorySnippet = payload.memory.content.slice(0, 1400);
+
       // Atomic SQLite BEGIN IMMEDIATE task claim BEFORE spawning Codex (eliminates duplicate concurrent dispatch!)
       const claimedBatch = ledger.claimReadyTasks(pid, {
         owner: "codex",
         limit: maxBatch,
-        claimedBy: "team_auto_dispatch",
+        claimedBy: serverInstanceId,
         taskIds: readyCodexTasks.map((t) => t.id),
       });
 
@@ -1387,16 +1486,13 @@ export function createDuoTeamServer(options: {
         };
       }
 
-      const recMap = new Map(schedule.recommendations.map((r) => [r.taskId, r]));
-      const pinnedMemories = ledger.searchMemoryItems(pid, { pinnedOnly: true, limit: 12 });
-      const pinnedFiles = ledger.listPinnedFiles(pid);
-      const projectMap = buildSmartProjectMap(proj.rootPath, 1800);
-      const memorySnippet = payload.memory.content.slice(0, 1400);
       const wantWorktree = useWorktreeForGit ?? claimedBatch.length > 1;
 
       inFlightSpawns += claimedBatch.length;
       const settled = await Promise.allSettled(
         claimedBatch.map(async ({ task, claimToken, previousStatus }) => {
+          const inFlightKey = `${pid}:${task.id}:${claimToken}`;
+          inFlightTaskIds.add(inFlightKey);
           try {
             let cwd = proj.rootPath;
             if (wantWorktree) {
@@ -1447,6 +1543,7 @@ export function createDuoTeamServer(options: {
               projectId: pid,
               role: `${task.id} · ${task.title.slice(0, 24)}`,
               taskId: task.id,
+              claimToken,
               model: resolvedCfg.model,
               effort: resolvedCfg.effort,
               sandbox: "workspace-write",
@@ -1455,6 +1552,17 @@ export function createDuoTeamServer(options: {
               async: true,
             });
 
+            const bound = ledger.bindTaskThread(pid, task.id, claimToken, snap.threadId);
+            if (snap.status === "failed" || snap.status === "interrupted") {
+              if (bound) handleThreadUpdate({ ...snap, projectId: pid, taskId: task.id, claimToken });
+              throw new Error(snap.lastError ?? "Codex 线程在派发完成前已退出。");
+            }
+            if (!bound) {
+              if (snap.status === "running" || snap.status === "waiting_approval") {
+                await bridge.interrupt(snap.threadId).catch(() => undefined);
+              }
+              throw new Error("认领已失效，线程未绑定到任务。");
+            }
             threadProjectMap.set(snap.threadId, pid);
             ledger.saveRun(pid, {
               threadId: snap.threadId,
@@ -1464,11 +1572,10 @@ export function createDuoTeamServer(options: {
               effort: snap.effort,
               cwd: snap.cwd,
               status: snap.status,
-              lastSummary: "",
-              finalOutput: "",
+              lastSummary: snap.reasoningSummary.slice(-1500),
+              finalOutput: snap.latestOutput.slice(-8000),
               updatedAt: snap.updatedAt,
             });
-            ledger.updateTask(pid, task.id, { codexThreadId: snap.threadId, status: "running" });
             ledger.postMessage(pid, {
               taskId: task.id,
               fromAgent: "Scheduler (智能调度)",
@@ -1479,11 +1586,16 @@ export function createDuoTeamServer(options: {
 
             return { taskId: task.id, threadId: snap.threadId, claimToken, model: snap.model, effort: snap.effort, cwd, reason: rec?.reason };
           } catch (err) {
-            // Roll back atomic claim so the task is NOT stuck in running if spawn fails
-            ledger.releaseTaskClaim(pid, task.id, claimToken, previousStatus);
-            throw new Error(`任务 ${task.id} 启动失败并已回滚认领: ${err instanceof Error ? err.message : String(err)}`);
+            if (isRateLimitError(err)) {
+              openQuotaCircuit(CODEX_RATE_LIMIT_REASON);
+              recoverThreadTask(pid, task.id, claimToken, { reason: "触发 Codex 额度熔断", rateLimited: true });
+            } else {
+              ledger.releaseTaskClaim(pid, task.id, claimToken, previousStatus);
+            }
+            throw new Error(`任务 ${task.id} 派发失败：${err instanceof Error ? err.message : String(err)}`);
           } finally {
             inFlightSpawns = Math.max(0, inFlightSpawns - 1);
+            inFlightTaskIds.delete(inFlightKey);
           }
         })
       );
@@ -1500,7 +1612,7 @@ export function createDuoTeamServer(options: {
         content: [
           {
             type: "text",
-            text: `已原子并发派发 ${dispatched.length} 个就绪 Codex 任务${failed.length ? `（${failed.length} 个启动失败已回滚）` : ""}：\n${summarizeText({ dispatched, failed })}`,
+            text: `已原子并发派发 ${dispatched.length} 个就绪 Codex 任务${failed.length ? `（${failed.length} 个派发失败）` : ""}：\n${summarizeText({ dispatched, failed })}`,
           },
         ],
         structuredContent: { dispatched, failed, dashboard: refreshed } as unknown as Record<string, unknown>,

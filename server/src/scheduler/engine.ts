@@ -323,7 +323,7 @@ export function analyzeSchedule(params: {
   }
 
   const readyTasks = tasks
-    .filter((t) => (t.status === "todo" || t.status === "rework") && t.ready)
+    .filter((t) => t.ready && (t.status === "todo" || (t.status === "rework" && t.reworkCount < t.maxReworks)))
     .map((t) => t.id);
 
   const cfg = project ?? globalSettings;

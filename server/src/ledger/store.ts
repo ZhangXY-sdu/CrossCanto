@@ -1464,6 +1464,79 @@ export class TeamLedger {
     return this.listTasks(projectId).find((t) => t.id === taskId) ?? null;
   }
 
+  public bindTaskThread(projectId: string, taskId: string, claimToken: string, threadId: string): boolean {
+    const project = this.getProject(projectId);
+    if (!project) return false;
+    const changed = this.getProjectDb(project).prepare(
+      `UPDATE tasks SET codex_thread_id = ?, version = version + 1, updated_at = ?
+       WHERE id = ? AND status = 'running' AND claim_token = ?`
+    ).run(threadId, nowIso(), taskId, claimToken).changes === 1;
+    if (changed) this.touchProject(project.id);
+    return changed;
+  }
+
+  public recoverTaskFromThreadFailure(
+    projectId: string,
+    taskId: string,
+    claimToken: string,
+    opts: { reason: string; interruptedByUser?: boolean; rateLimited?: boolean; approvalTimedOut?: boolean; incrementRework?: boolean }
+  ): { recovered: boolean; nextStatus?: TaskStatus; reworkCount?: number } {
+    const project = this.getProject(projectId);
+    if (!project) return { recovered: false };
+    const db = this.getProjectDb(project);
+    const delta = opts.incrementRework ? 1 : 0;
+    const needsHuman = opts.interruptedByUser || opts.rateLimited || opts.approvalTimedOut;
+    const row = withTransaction(db, () => db.prepare(
+      `UPDATE tasks
+       SET status = CASE WHEN ? OR rework_count + ? >= max_reworks THEN 'awaiting_human' ELSE 'rework' END,
+           rework_count = rework_count + ?, claim_token = NULL, claimed_by = NULL, lease_expires_at = NULL,
+           version = version + 1, updated_at = ?
+       WHERE id = ? AND status = 'running' AND claim_token = ?
+       RETURNING status, rework_count`
+    ).get(needsHuman ? 1 : 0, delta, delta, nowIso(), taskId, claimToken));
+    if (!row) return { recovered: false };
+    this.touchProject(project.id);
+    return { recovered: true, nextStatus: row.status as TaskStatus, reworkCount: Number(row.rework_count) };
+  }
+
+  public reconcileOrphanedTasks(
+    projectId: string,
+    opts: { serverInstanceId: string; liveThreadIds: string[]; inFlightTaskIds?: string[] }
+  ): TaskRecord[] {
+    const project = this.getProject(projectId);
+    if (!project) return [];
+    const db = this.getProjectDb(project);
+    const liveThreads = new Set(opts.liveThreadIds);
+    const inFlight = new Set(opts.inFlightTaskIds);
+    const recovered = withTransaction(db, () => {
+      const ts = nowIso();
+      const rows = db.prepare(
+        `SELECT id, codex_thread_id, claim_token, claimed_by, lease_expires_at
+         FROM tasks WHERE owner = 'codex' AND status = 'running'`
+      ).all();
+      const update = db.prepare(
+        `UPDATE tasks
+         SET status = CASE WHEN rework_count >= max_reworks THEN 'awaiting_human' ELSE 'rework' END,
+             claim_token = NULL, claimed_by = NULL, lease_expires_at = NULL, version = version + 1, updated_at = ?
+         WHERE id = ? AND owner = 'codex' AND status = 'running' AND claim_token IS ?`
+      );
+      const ids = new Set<string>();
+      for (const row of rows) {
+        const id = String(row.id);
+        const threadId = row.codex_thread_id;
+        const leaseExpiresAt = row.lease_expires_at;
+        const expired = typeof leaseExpiresAt === "string" && leaseExpiresAt <= ts;
+        if (inFlight.has(id) && typeof leaseExpiresAt === "string" && !expired) continue;
+        if (typeof threadId === "string" && liveThreads.has(threadId)) continue;
+        if (row.claimed_by === opts.serverInstanceId && threadId === null && !expired) continue;
+        if (update.run(ts, id, row.claim_token ?? null).changes === 1) ids.add(id);
+      }
+      return ids.size ? this.listTasks(project.id).filter((task) => ids.has(task.id)) : [];
+    });
+    if (recovered.length) this.touchProject(project.id);
+    return recovered;
+  }
+
   /**
    * Atomically claim up to `limit` ready tasks inside a SQLite BEGIN IMMEDIATE transaction.
    * Prevents duplicate concurrent dispatch under parallel calls to team_auto_dispatch.
@@ -1507,7 +1580,8 @@ export class TeamLedger {
       const updateStmt = db.prepare(
         `UPDATE tasks
          SET status = 'running', claim_token = ?, claimed_by = ?, lease_expires_at = ?, version = version + 1, updated_at = ?
-         WHERE id = ? AND version = ? AND status IN ('todo', 'rework')`
+         WHERE id = ? AND version = ? AND status IN ('todo', 'rework')
+           AND (status = 'todo' OR rework_count < max_reworks)`
       );
 
       for (const r of rows) {
@@ -1558,7 +1632,7 @@ export class TeamLedger {
         .prepare(
           `UPDATE tasks
            SET status = ?, claim_token = NULL, claimed_by = NULL, lease_expires_at = NULL, version = version + 1, updated_at = ?
-           WHERE id = ? AND claim_token = ?`
+           WHERE id = ? AND status = 'running' AND claim_token = ?`
         )
         .run(fallbackStatus, ts, taskId, claimToken);
       return Number(info.changes ?? 0) === 1;
