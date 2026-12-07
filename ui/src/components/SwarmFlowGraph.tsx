@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { UiIconEye } from "./Icons";
 
 export interface FlowGraphTask {
   id: string;
@@ -1221,7 +1222,7 @@ export function SwarmFlowGraph({
 
           {/* Subtle dot grid background */}
           <pattern id="dtDotGrid" width="22" height="22" patternUnits="userSpaceOnUse">
-            <circle cx="1.5" cy="1.5" r="0.9" fill="rgba(100,116,139,0.16)" />
+            <circle cx="1.5" cy="1.5" r="0.9" fill="var(--graph-grid, rgba(100,116,139,0.2))" />
           </pattern>
           <rect width={CANVAS_W} height={CANVAS_H} fill="url(#dtDotGrid)" />
 
@@ -1242,15 +1243,15 @@ export function SwarmFlowGraph({
               const fromNode = nodes.find((n) => n.id === edge.fromId);
               const activeStroke =
                 fromNode?.engine === "codex"
-                  ? "#047857"
+                  ? "var(--emerald, #047857)"
                   : fromNode?.engine === "human"
-                    ? "#b45309"
-                    : "#3b4cca";
+                    ? "var(--amber, #b45309)"
+                    : "var(--indigo, #3b4cca)";
               const baseStroke = edge.isStructural
-                ? "rgba(100,116,139,0.28)"
+                ? "var(--graph-grid, rgba(100,116,139,0.28))"
                 : edge.isBroadcast
-                  ? "rgba(59,76,202,0.48)"
-                  : "#181c28";
+                  ? "var(--indigo, #3b4cca)"
+                  : "var(--graph-edge, #181c28)";
               const stroke = isCurrent ? activeStroke : isSelectedEdge ? activeStroke : baseStroke;
               const strokeWidth = edge.isStructural
                 ? 1.4
@@ -1278,7 +1279,7 @@ export function SwarmFlowGraph({
                   {/* Count pill on high-traffic edges */}
                   {edge.count > 1 && !edge.isStructural && (
                     <g transform={`translate(${geom.mx.toFixed(1)}, ${geom.my.toFixed(1)})`}>
-                      <rect x={-11} y={-8} width={22} height={16} rx={8} fill="#ffffff" stroke={stroke} strokeWidth={1.1} />
+                      <rect x={-11} y={-8} width={22} height={16} rx={8} fill="var(--graph-canvas, #ffffff)" stroke={stroke} strokeWidth={1.1} />
                       <text
                         textAnchor="middle"
                         dominantBaseline="central"
@@ -1317,18 +1318,17 @@ export function SwarmFlowGraph({
 
               const accent =
                 node.engine === "codex"
-                  ? "#047857"
+                  ? "var(--emerald, #047857)"
                   : node.engine === "human"
-                    ? "#b45309"
-                    : "#3b4cca";
-              const icon =
-                node.isCoordinator
-                  ? "🧠"
-                  : node.engine === "codex"
-                    ? "🤖"
-                    : node.engine === "human"
-                      ? "👤"
-                      : "🐝";
+                    ? "var(--amber, #b45309)"
+                    : "var(--indigo, #3b4cca)";
+              const glyphCode = node.isCoordinator
+                ? "CC"
+                : node.engine === "codex"
+                  ? "G"
+                  : node.engine === "human"
+                    ? "H"
+                    : "S";
 
               const labelText = truncateLabel(node.label, 15);
               const pillW = Math.max(122, Math.min(176, labelText.length * 8.6 + 52));
@@ -1396,39 +1396,58 @@ export function SwarmFlowGraph({
                     width={pillW}
                     height={pillH}
                     rx={19}
-                    fill={isSpeaker ? (node.engine === "codex" ? "#ecfdf5" : "#eef2ff") : "#f8fafc"}
-                    stroke={isSelected || isSpeaker ? accent : isAlive ? "#1e293b" : "#64748b"}
+                    fill={
+                      isSpeaker
+                        ? node.engine === "codex"
+                          ? "var(--graph-node-active-b, #ecfdf5)"
+                          : "var(--graph-node-active-a, #eef2ff)"
+                        : "var(--graph-node-bg, #f8fafc)"
+                    }
+                    stroke={isSelected || isSpeaker ? accent : isAlive ? "var(--graph-node-stroke, #1e293b)" : "var(--graph-node-muted, #64748b)"}
                     strokeWidth={isSelected || isSpeaker || node.isCoordinator ? 2 : 1.5}
                     strokeDasharray={isAlive ? undefined : "3.5 3"}
                   />
 
-                  {/* Icon + Status Dot */}
+                  {/* Crisp Monochrome Vector Monogram + Status Dot (zero OS emoji fuzziness) */}
+                  <circle
+                    cx={x0 + 19}
+                    cy={0}
+                    r={10.5}
+                    fill={accent}
+                    fillOpacity={isAlive ? 0.16 : 0.08}
+                    stroke={accent}
+                    strokeOpacity={isAlive ? 0.65 : 0.3}
+                    strokeWidth={1.1}
+                  />
                   <text
-                    x={x0 + 20}
-                    y={1}
+                    x={x0 + 19}
+                    y={0.5}
                     textAnchor="middle"
                     dominantBaseline="central"
-                    fontSize={14}
+                    fontSize={glyphCode.length > 1 ? 7.8 : 9.2}
+                    fontWeight={750}
+                    letterSpacing="-0.02em"
+                    fill={accent}
                   >
-                    {icon}
+                    {glyphCode}
                   </text>
                   <circle
-                    cx={x0 + 30}
-                    cy={y0 + 10}
-                    r={3.4}
+                    cx={x0 + 27.5}
+                    cy={y0 + 10.5}
+                    r={3.2}
                     fill={statusDotColor}
-                    stroke="#ffffff"
+                    stroke="var(--graph-canvas, #ffffff)"
                     strokeWidth={1.2}
                   />
 
                   {/* Node Label */}
                   <text
-                    x={x0 + 38}
+                    x={x0 + 36}
                     y={node.model ? -3 : 1}
                     dominantBaseline="central"
-                    fontSize={12.5}
+                    fontSize={12.2}
                     fontWeight={node.isCoordinator || isSpeaker ? 700 : 600}
-                    fill={isAlive ? "#0f172a" : "#64748b"}
+                    fill={isAlive ? "var(--text, #0f172a)" : "var(--graph-node-muted, #64748b)"}
                     textDecoration={!isAlive && node.status === "done" ? "line-through" : undefined}
                   >
                     {labelText}
@@ -1437,7 +1456,7 @@ export function SwarmFlowGraph({
                   {/* Tiny model/engine sublabel inside capsule when present */}
                   {node.model && (
                     <text
-                      x={x0 + 38}
+                      x={x0 + 36}
                       y={10.5}
                       dominantBaseline="central"
                       fontSize={9.2}
@@ -1451,8 +1470,8 @@ export function SwarmFlowGraph({
                   {/* @all N broadcast badge on top-right of capsule */}
                   {bCount > 0 && (
                     <g transform={`translate(${pillW / 2 - 8}, ${y0 - 2})`}>
-                      <rect x={-18} y={-8} width={40} height={16} rx={8} fill="#eef2ff" stroke="#6366f1" strokeWidth={1} />
-                      <text textAnchor="middle" x={2} dominantBaseline="central" fontSize={9.2} fontWeight={700} fill="#4f46e5">
+                      <rect x={-18} y={-8} width={40} height={16} rx={8} fill="var(--graph-node-active-a, #eef2ff)" stroke="var(--indigo, #3b4cca)" strokeWidth={1} />
+                      <text textAnchor="middle" x={2} dominantBaseline="central" fontSize={9.2} fontWeight={700} fill="var(--indigo, #3b4cca)">
                         @all {bCount}
                       </text>
                     </g>
@@ -1465,11 +1484,11 @@ export function SwarmFlowGraph({
 
         {/* Legend Footer (matching Swarm's clean legend) */}
         <div className="flow-legend">
-          <span><strong style={{ color: "#1e293b" }}>——●</strong> 直接通信 / 派发（粗细表示次数）</span>
-          <span><strong style={{ color: "#4f46e5" }}>- - ●</strong> 通过 @all 广播（开启“展开 @all”时绘制）</span>
-          <span><strong style={{ color: "#64748b" }}>◌</strong> 虚线胶囊：已完成 / 非活跃</span>
-          <span className="pill todo" style={{ fontSize: 10, padding: "1px 6px" }}>@all N</span>
-          <span className="muted">广播计数 · 节点可拖拽微调，点击查看明细</span>
+          <span><strong style={{ color: "var(--graph-edge)" }}>——●</strong> 直接通信 / 派发（粗细表示次数）</span>
+          <span><strong style={{ color: "var(--indigo)" }}>- - ●</strong> 通过 @all 广播（开启“展开 @all”时绘制）</span>
+          <span><strong style={{ color: "var(--text-faint)" }}>◌</strong> 虚线胶囊：已完成 / 非活跃</span>
+          <span className="pill xs todo">@all N</span>
+          <span className="muted">CC 主控 · S Swarm · G GPT · H 人工 · 可拖拽微调</span>
         </div>
       </div>
 
@@ -1560,11 +1579,10 @@ export function SwarmFlowGraph({
                 <button
                   key={art}
                   type="button"
-                  className="btn sm ghost"
-                  style={{ fontSize: 11, padding: "2px 7px" }}
+                  className="btn xs ghost"
                   onClick={() => onPreviewArtifact?.(art)}
                 >
-                  👁️ {art.split("/").pop()}
+                  <UiIconEye size={11} /> {art.split("/").pop()}
                 </button>
               ))}
             </div>

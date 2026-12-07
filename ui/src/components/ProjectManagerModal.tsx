@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { UiIconFolder, UiIconSettings } from "./Icons";
 
 export interface ProjectSummaryItem {
   id: string;
@@ -91,8 +92,10 @@ export function ProjectManagerModal({
       <div className="preview-sheet pm-modal" onClick={(e) => e.stopPropagation()}>
         <div className="preview-head">
           <div className="row" style={{ gap: 8 }}>
-            <strong style={{ fontSize: 14 }}>⚙️ CrossCanto 项目管理中心</strong>
-            <span className="pill todo">共 {summaries.length} 个项目</span>
+            <strong className="row" style={{ fontSize: 14, gap: 6 }}>
+              <UiIconSettings size={15} /> CrossCanto 项目管理中心
+            </strong>
+            <span className="pill xs todo">共 {summaries.length} 个项目</span>
           </div>
           <div className="row" style={{ gap: 6 }}>
             <div className="flow-seg">
@@ -206,8 +209,8 @@ export function ProjectManagerModal({
                         )}
                       </div>
 
-                      <div className="muted" style={{ fontSize: 11.5, wordBreak: "break-all" }}>
-                        📁 {p.rootPath}
+                      <div className="muted row" style={{ fontSize: 11.5, wordBreak: "break-all", gap: 5 }}>
+                        <UiIconFolder size={12} /> <span>{p.rootPath}</span>
                       </div>
 
                       <div className="row" style={{ gap: 8, fontSize: 11.5 }}>
@@ -302,7 +305,9 @@ export function ProjectManagerModal({
                         <div className="muted" style={{ fontSize: 11 }}>
                           任务 {srcProj.taskCount} · 消息 {srcProj.messageCount} · 记忆 {srcProj.memoryCount} · 运行 {srcProj.runCount}
                           <br />
-                          📁 {srcProj.rootPath}
+                          <span className="row" style={{ gap: 4, marginTop: 2 }}>
+                            <UiIconFolder size={11} /> <span>{srcProj.rootPath}</span>
+                          </span>
                         </div>
                       )}
                     </div>
@@ -327,7 +332,9 @@ export function ProjectManagerModal({
                         <div className="muted" style={{ fontSize: 11 }}>
                           任务 {tgtProj.taskCount} · 消息 {tgtProj.messageCount} · 记忆 {tgtProj.memoryCount} · 运行 {tgtProj.runCount}
                           <br />
-                          📁 {tgtProj.rootPath}
+                          <span className="row" style={{ gap: 4, marginTop: 2 }}>
+                            <UiIconFolder size={11} /> <span>{tgtProj.rootPath}</span>
+                          </span>
                         </div>
                       )}
                     </div>

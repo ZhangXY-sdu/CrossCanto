@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-0.8.0-3b4cca?style=flat-square" alt="Version" />
+  <img src="https://img.shields.io/badge/Version-0.9.0-3b4cca?style=flat-square" alt="Version" />
   <img src="https://img.shields.io/badge/Extra%20API%20Cost-%240-047857?style=flat-square" alt="Zero Extra API Cost" />
   <img src="https://img.shields.io/badge/Tests-28%20Passing%20(8--Class%20Chaos)-047857?style=flat-square" alt="28 Tests Passing" />
   <img src="https://img.shields.io/badge/Multi--Agent-Gemini%20Swarm%20%C3%97%20GPT%20Codex-3b4cca?style=flat-square" alt="Hybrid Swarm" />
@@ -238,8 +238,9 @@ npm test            # Run all 28 automated tests (8-class Chaos Fault-Injection,
 - **Roadmap**:
   - **v0.6.0**: VerifyGuard Sandboxed Verification, Atomic Task Claiming, Lease Overlap File Locks, Event-Driven GPT→Swarm Wakeup, AI Research Experiment & Citation Ledger, Git Worktree Diff/Safe-Merge Wizard.
   - **v0.7.0**: Crash Recovery & Cold-Start Orphan Reconciliation, 429/0% Quota Circuit Breaker, Approval Timeout Watchdog, 8-Class Chaos Fault-Injection Suite, [Real Dogfooding Case Study](./docs/case-study-dogfooding.md), [4-Domain Public Benchmark Suite & Live Results](./benchmarks/RESULTS.md), Click-to-Expand DAG & Smart Same-Folder Project Reuse.
-  - **v0.8.0 (Current)**: **Rebrand to CrossCanto · 交鸣 (*Different minds. Better outcomes.*) with 100% backward compatibility**, bespoke polyphonic emblem & Precision Studio × Editorial UI redesign, **Swarm-Style Interactive Flow Graph Tab (timeline replay + PNG/SVG export)**, and **Project Management Center (rename, safe delete, transactional lossless merge)** — 28/28 tests green.
-  - **v0.9.0 (Next)**: Cross-platform Linux/Windows verification sandboxes, full-duplex event-driven Swarm protocol & automated online DOI citation verification.
+  - **v0.8.0**: Rebrand to CrossCanto · 交鸣 (*Different minds. Better outcomes.*) with 100% backward compatibility, bespoke polyphonic emblem, Swarm-Style Interactive Flow Graph Tab, and Project Management Center (rename, safe delete, transactional lossless merge).
+  - **v0.9.0 (Current)**: **Industrial UI Polish** — unified `1.65px` stroke SVG icon library (zero emoji clutter), **`oklch()` 5-palette perceptual theme engine** (`System / Paper / Obsidian / Grove / Iris`), **inline line-level Diff & slide/page/paragraph PPTX/PDF/DOCX/LaTeX/Image review annotations with floating rework chip dock**, and **3-state compact Squad Radar (`Pinned / Active / Settled`) with cross-thread draft persistence**.
+  - **v1.0.0 (Next)**: Budgeted Portable Handoffs across providers, pre-wave Git Checkpoints & rollback, Provider Adapter / ACP abstraction, and cross-platform verification sandboxes.
 
 ---
 

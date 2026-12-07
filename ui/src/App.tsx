@@ -7,12 +7,66 @@ import {
 import { z } from "zod";
 import {
   ArtifactPreviewModal,
-  CATEGORY_BADGE,
   type ArtifactCategory,
   type ArtifactPreviewResult,
 } from "./components/ArtifactPreviewModal";
+import {
+  AnnotatableDiff,
+  formatAnnotationsReworkPrompt,
+  type ReviewAnnotation,
+} from "./components/AnnotatableDiff";
+import {
+  ActivityIcon,
+  CategoryIcon,
+  UiIconAlert,
+  UiIconBookmark,
+  UiIconCheck,
+  UiIconCheckCircle,
+  UiIconClock,
+  UiIconColumns,
+  UiIconCommentPlus,
+  UiIconEye,
+  UiIconFileText,
+  UiIconFlask,
+  UiIconGitBranch,
+  UiIconImage,
+  UiIconLayoutList,
+  UiIconLock,
+  UiIconPackage,
+  UiIconPalette,
+  UiIconPin,
+  UiIconSend,
+  UiIconSettings,
+  UiIconShield,
+  UiIconX,
+  UiIconXCircle,
+} from "./components/Icons";
+import {
+  THEME_PALETTES,
+  applyPaletteTheme,
+  loadSavedTheme,
+  type ThemePaletteId,
+} from "./theme/palettes";
 import { SwarmFlowGraph } from "./components/SwarmFlowGraph";
 import { ProjectManagerModal, type ProjectSummaryItem } from "./components/ProjectManagerModal";
+
+function readLocalJson<T>(key: string, fallback: T): T {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return fallback;
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function writeLocalJson(key: string, value: unknown): void {
+  try {
+    window.localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // ignore storage quota / sandbox limits
+  }
+}
 
 function CrossCantoMark() {
   return (
@@ -907,6 +961,40 @@ export function AppView() {
   const [projectSummaries, setProjectSummaries] = useState<ProjectSummaryItem[]>([]);
   const [pmLoading, setPmLoading] = useState(false);
 
+  // v0.9.0 T3 Code-inspired Studio Polish: oklch() Theme Switcher, Review Annotation Queue & 3-State Squad Radar
+  const [themeId, setThemeId] = useState<ThemePaletteId>(() => loadSavedTheme());
+  const [showThemeMenu, setShowThemeMenu] = useState(false);
+  const themeMenuRef = useRef<HTMLDivElement | null>(null);
+  const [reviewAnnotations, setReviewAnnotations] = useState<ReviewAnnotation[]>([]);
+  const [reviewExtraNote, setReviewExtraNote] = useState("");
+  const [reviewTarget, setReviewTarget] = useState<string>("auto");
+  const [pinnedThreadIds, setPinnedThreadIds] = useState<string[]>([]);
+  const [squadViewMode, setSquadViewMode] = useState<"radar" | "cards">("radar");
+  const [selectedRadarThreadId, setSelectedRadarThreadId] = useState<string | null>(null);
+  const loadedDraftPidRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    applyPaletteTheme(themeId);
+  }, [themeId]);
+
+  useEffect(() => {
+    if (!showThemeMenu) return;
+    const onDocClick = (e: MouseEvent) => {
+      if (themeMenuRef.current && !themeMenuRef.current.contains(e.target as Node)) {
+        setShowThemeMenu(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setShowThemeMenu(false);
+    };
+    window.addEventListener("mousedown", onDocClick);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onDocClick);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [showThemeMenu]);
+
   // Pixel-exact measurement for spring-gliding tab indicator (ResizeObserver + font ready)
   useLayoutEffect(() => {
     const updateGlider = () => {
@@ -927,7 +1015,7 @@ export function AppView() {
   }, [tab, state?.tasks.length, state?.messages.length, state?.codex.activeThreads.length, state?.memoryItems?.length, state?.swarm?.recentRelays.length]);
 
   useEffect(() => {
-    const app = new App({ name: "CrossCanto Workbench", version: "0.8.0" }, {});
+    const app = new App({ name: "CrossCanto Workbench", version: "0.9.0" }, {});
     appRef.current = app;
 
     app.ontoolresult = (result) => {
@@ -1419,6 +1507,131 @@ export function AppView() {
       setNotice(`合并项目失败: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setPmLoading(false);
+    }
+  }
+
+  // Persist cross-thread drafts, pinned threads & staged review annotations per project
+  useEffect(() => {
+    const pid = activeProject?.id ?? null;
+    if (!pid || loadedDraftPidRef.current === pid) return;
+    loadedDraftPidRef.current = pid;
+    setSteerInputs(readLocalJson<Record<string, string>>(`crosscanto.drafts.steer.${pid}`, {}));
+    setResumeInputs(readLocalJson<Record<string, string>>(`crosscanto.drafts.resume.${pid}`, {}));
+    setBroadcastInput(readLocalJson<string>(`crosscanto.drafts.broadcast.${pid}`, ""));
+    setPinnedThreadIds(readLocalJson<string[]>(`crosscanto.pinnedThreads.${pid}`, []));
+    setReviewAnnotations(readLocalJson<ReviewAnnotation[]>(`crosscanto.annotations.${pid}`, []));
+  }, [activeProject?.id]);
+
+  useEffect(() => {
+    const pid = activeProject?.id;
+    if (!pid || loadedDraftPidRef.current !== pid) return;
+    writeLocalJson(`crosscanto.drafts.steer.${pid}`, steerInputs);
+  }, [activeProject?.id, steerInputs]);
+
+  useEffect(() => {
+    const pid = activeProject?.id;
+    if (!pid || loadedDraftPidRef.current !== pid) return;
+    writeLocalJson(`crosscanto.drafts.resume.${pid}`, resumeInputs);
+  }, [activeProject?.id, resumeInputs]);
+
+  useEffect(() => {
+    const pid = activeProject?.id;
+    if (!pid || loadedDraftPidRef.current !== pid) return;
+    writeLocalJson(`crosscanto.drafts.broadcast.${pid}`, broadcastInput);
+  }, [activeProject?.id, broadcastInput]);
+
+  useEffect(() => {
+    const pid = activeProject?.id;
+    if (!pid || loadedDraftPidRef.current !== pid) return;
+    writeLocalJson(`crosscanto.pinnedThreads.${pid}`, pinnedThreadIds);
+  }, [activeProject?.id, pinnedThreadIds]);
+
+  useEffect(() => {
+    const pid = activeProject?.id;
+    if (!pid || loadedDraftPidRef.current !== pid) return;
+    writeLocalJson(`crosscanto.annotations.${pid}`, reviewAnnotations);
+  }, [activeProject?.id, reviewAnnotations]);
+
+  function addReviewAnnotation(input: Omit<ReviewAnnotation, "id" | "createdAt">) {
+    const item: ReviewAnnotation = {
+      ...input,
+      id: `ann-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      createdAt: new Date().toISOString(),
+    };
+    setReviewAnnotations((prev) => [...prev, item]);
+    if (input.suggestedThreadId && reviewTarget === "auto") {
+      setReviewTarget(`thread:${input.suggestedThreadId}`);
+    }
+    setNotice(`已加入返工批注队列：${input.targetPath}（${input.location}）`);
+  }
+
+  function removeReviewAnnotation(id: string) {
+    setReviewAnnotations((prev) => prev.filter((a) => a.id !== id));
+  }
+
+  function togglePinThread(threadId: string) {
+    setPinnedThreadIds((prev) =>
+      prev.includes(threadId) ? prev.filter((id) => id !== threadId) : [threadId, ...prev]
+    );
+  }
+
+  async function dispatchReviewAnnotations() {
+    const app = appRef.current;
+    if (!app || !activeProject || reviewAnnotations.length === 0) return;
+    const prompt = formatAnnotationsReworkPrompt(reviewAnnotations, reviewExtraNote);
+    const defaultThread =
+      sortedActiveThreads[0]?.threadId ??
+      reviewAnnotations.find((a) => a.suggestedThreadId)?.suggestedThreadId ??
+      historicalRuns[0]?.threadId ??
+      null;
+    const target = reviewTarget === "auto" ? (defaultThread ? `thread:${defaultThread}` : canMessage ? "gemini" : "ledger") : reviewTarget;
+
+    reqSeqRef.current += 1;
+    setLoading(true);
+    try {
+      // Record audit review message in project ledger
+      await app.callServerTool({
+        name: "team_message_post",
+        arguments: {
+          project: activeProject.id,
+          fromAgent: "Human",
+          toAgent: target === "gemini" ? "Gemini" : target.startsWith("thread:") ? "Codex" : "All",
+          kind: "review",
+          content: prompt,
+          refs: Array.from(new Set(reviewAnnotations.map((a) => a.targetPath))),
+        },
+      });
+
+      if (target.startsWith("thread:")) {
+        const tid = target.slice("thread:".length);
+        await app.callServerTool({
+          name: "codex_message",
+          arguments: {
+            threadId: tid,
+            project: activeProject.id,
+            cwd: activeProject.rootPath,
+            text: prompt,
+            steerIfRunning: true,
+            async: true,
+          },
+        });
+        setNotice(`已打包 ${reviewAnnotations.length} 条批注发回 Codex 线程 ${tid.slice(0, 8)} 返工`);
+        setTab("workers");
+        setSelectedRadarThreadId(tid);
+      } else if (target === "gemini" && canMessage) {
+        await sendToConversation(prompt);
+        setNotice(`已打包 ${reviewAnnotations.length} 条批注发送至 Antigravity Gemini 对话`);
+      } else {
+        setNotice(`已将 ${reviewAnnotations.length} 条审阅批注写入项目协作流`);
+        setTab("feed");
+      }
+      setReviewAnnotations([]);
+      setReviewExtraNote("");
+      await refresh();
+    } catch (err) {
+      setNotice(`发送批注失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setLoading(false);
     }
   }
 
@@ -2403,7 +2616,7 @@ export function AppView() {
                 onClick={openProjectManager}
                 title="项目管理中心：重命名、安全删除项目、无损合并两个项目"
               >
-                ⚙️ 管理
+                <UiIconSettings size={13} /> 管理
               </button>
             )}
           </div>
@@ -2417,7 +2630,50 @@ export function AppView() {
               <span className={`dot ${autoSync && runningCount > 0 ? "pulse" : ""}`} style={{ color: autoSync ? "var(--emerald)" : "var(--text-faint)" }} />
               <span>{autoSync ? (runningCount > 0 ? "1.2s 实时" : "3s 自动") : "已暂停"}</span>
             </button>
-            <button className="btn sm" onClick={() => refresh(undefined, true)} disabled={loading} title="立即同步最新状态">
+            <div className="theme-menu-wrap" ref={themeMenuRef}>
+              <button
+                type="button"
+                className={`btn sm icon-only ${showThemeMenu ? "primary" : "ghost"}`}
+                onClick={() => setShowThemeMenu((v) => !v)}
+                title="切换 oklch() 主题配色（纸墨 / 黑曜 / 苍松 / 鸢尾 / 跟随宿主）"
+                aria-label="切换主题配色"
+              >
+                <UiIconPalette size={13.5} />
+              </button>
+              {showThemeMenu && (
+                <div className="theme-popover" role="menu">
+                  <div className="kicker" style={{ padding: "3px 8px 4px" }}>主题配色 · OKLCH</div>
+                  {THEME_PALETTES.map((p) => {
+                    const active = themeId === p.id;
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        role="menuitem"
+                        className={`theme-option ${active ? "active" : ""}`}
+                        onClick={() => {
+                          setThemeId(p.id);
+                          setShowThemeMenu(false);
+                        }}
+                      >
+                        <span className="row" style={{ gap: 7 }}>
+                          <span className="theme-swatch" style={{ background: p.swatchBg }}>
+                            <span className="theme-swatch-dots">
+                              <span className="theme-swatch-dot" style={{ background: p.swatchAccentA }} />
+                              <span className="theme-swatch-dot" style={{ background: p.swatchAccentB }} />
+                            </span>
+                          </span>
+                          <span>{p.label}</span>
+                          <span className="muted" style={{ fontSize: 10 }}>{p.enName}</span>
+                        </span>
+                        {active && <UiIconCheck size={12} />}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+            <button className="btn sm icon-only" onClick={() => refresh(undefined, true)} disabled={loading} title="立即同步最新状态">
               <IconRefresh spinning={loading} />
             </button>
           </div>
@@ -3472,9 +3728,21 @@ export function AppView() {
                                         <div><strong>验收标准：</strong>{t.acceptanceCriteria}</div>
                                       )}
                                       {t.lastVerify && (
-                                        <div>
+                                        <div className="row" style={{ gap: 4 }}>
                                           <strong>最近验收：</strong>
-                                          {t.lastVerify.passed ? "✅ 通过" : t.lastVerify.requiresApproval ? "⚠️ 待放行" : "❌ 未通过"}
+                                          {t.lastVerify.passed ? (
+                                            <span style={{ color: "var(--emerald)", display: "inline-flex", alignItems: "center", gap: 3 }}>
+                                              <UiIconCheckCircle size={11.5} /> 通过
+                                            </span>
+                                          ) : t.lastVerify.requiresApproval ? (
+                                            <span style={{ color: "var(--amber)", display: "inline-flex", alignItems: "center", gap: 3 }}>
+                                              <UiIconAlert size={11.5} /> 待放行
+                                            </span>
+                                          ) : (
+                                            <span style={{ color: "var(--rose)", display: "inline-flex", alignItems: "center", gap: 3 }}>
+                                              <UiIconXCircle size={11.5} /> 未通过
+                                            </span>
+                                          )}
                                         </div>
                                       )}
                                     </div>
@@ -3505,11 +3773,13 @@ export function AppView() {
                     <div className="card subtle" style={{ padding: "10px 12px", gap: 8 }}>
                       <div className="row-between">
                         <div className="row" style={{ gap: 8 }}>
-                          <span className="pill codex">🌿 Git Worktree 并行分支审查与合入 ({subWts.length})</span>
+                          <span className="pill codex">
+                            <UiIconGitBranch size={11.5} /> Git Worktree 并行分支审查与合入 ({subWts.length})
+                          </span>
                           <span className="muted" style={{ fontSize: 11.5 }}>
                             主分支 <code>{state?.worktrees?.baseBranch || "main"}</code>
                             {(state?.worktrees?.mainDirtyFiles ?? 0) > 0
-                              ? ` · ⚠️ 主工作区有 ${state!.worktrees!.mainDirtyFiles} 个未提交改动`
+                              ? ` · 主工作区有 ${state!.worktrees!.mainDirtyFiles} 个未提交改动`
                               : " · 主工作区干净"}
                           </span>
                         </div>
@@ -3527,8 +3797,12 @@ export function AppView() {
                                   {wt.taskId && <span className="pill gemini">{wt.taskId}</span>}
                                   <span className="pill">{wt.commitsAhead} 个待合入提交</span>
                                   {wt.dirtyFiles > 0 && <span className="pill rework">{wt.dirtyFiles} 个未提交文件</span>}
-                                  {wt.verifyPassed === true && <span className="pill done">✅ 验收通过</span>}
-                                  {wt.verifyPassed === false && <span className="pill rework">⚠️ 验收未过</span>}
+                                  {wt.verifyPassed === true && (
+                                    <span className="pill xs done"><UiIconCheckCircle size={10.5} /> 验收通过</span>
+                                  )}
+                                  {wt.verifyPassed === false && (
+                                    <span className="pill xs rework"><UiIconAlert size={10.5} /> 验收未过</span>
+                                  )}
                                 </div>
                                 <div className="row" style={{ gap: 5 }}>
                                   <button className="btn sm" disabled={busy} onClick={() => inspectWorktreeDiff(wt)}>
@@ -3555,9 +3829,19 @@ export function AppView() {
                                 </div>
                               </div>
                               {diff && (
-                                <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                                  <pre className="code-block" style={{ maxHeight: 90, fontSize: 11 }}>{diff.diffStat}</pre>
-                                  <pre className="code-block" style={{ maxHeight: 220, fontSize: 11 }}>{diff.diff}</pre>
+                                <div className="list" style={{ gap: 6 }}>
+                                  {diff.diffStat && (
+                                    <pre className="code-block" style={{ maxHeight: 84, fontSize: 11 }}>{diff.diffStat}</pre>
+                                  )}
+                                  <AnnotatableDiff
+                                    diff={diff.diff}
+                                    fallbackPath={wt.branch}
+                                    maxHeight={280}
+                                    suggestedThreadId={wt.taskId ? taskMap.get(wt.taskId)?.codexThreadId ?? null : null}
+                                    annotations={reviewAnnotations}
+                                    onAddAnnotation={addReviewAnnotation}
+                                    onRemoveAnnotation={removeReviewAnnotation}
+                                  />
                                 </div>
                               )}
                             </div>
@@ -3633,10 +3917,10 @@ export function AppView() {
                             <div className="row">
                               {t.artifacts.map((a) => (
                                 <div key={a} className="row" style={{ gap: 3 }}>
-                                  <button className="btn sm" onClick={() => openArtifactPreview(a)} title="工作台内置预览">
-                                    👁️ {a}
+                                  <button className="btn xs" onClick={() => openArtifactPreview(a)} title="工作台内置预览与批注">
+                                    <UiIconEye size={11.5} /> {a}
                                   </button>
-                                  <button className="btn sm ghost" style={{ padding: "2px 6px", fontSize: 11 }} onClick={() => openWorkspaceFile(a)} title="在侧栏打开原文件">
+                                  <button className="btn xs ghost icon-only" onClick={() => openWorkspaceFile(a)} title="在侧栏打开原文件">
                                     <IconFile />
                                   </button>
                                 </div>
@@ -3658,15 +3942,19 @@ export function AppView() {
                                           : "rework"
                                   }`}
                                 >
-                                  {t.lastVerify.passed
-                                    ? "校验通过"
-                                    : t.lastVerify.blocked
-                                      ? "🛡️ 安全拦截"
-                                      : t.lastVerify.requiresApproval
-                                        ? "⚠️ 待审批验收命令"
-                                        : "校验未通过"}
+                                  {t.lastVerify.passed ? (
+                                    <><UiIconCheckCircle size={11} /> 校验通过</>
+                                  ) : t.lastVerify.blocked ? (
+                                    <><UiIconShield size={11} /> 安全拦截</>
+                                  ) : t.lastVerify.requiresApproval ? (
+                                    <><UiIconAlert size={11} /> 待审批验收命令</>
+                                  ) : (
+                                    <><UiIconXCircle size={11} /> 校验未通过</>
+                                  )}
                                 </span>
-                                {t.lastVerify.sandboxed && <span className="pill gemini">🛡️ 沙箱隔离执行</span>}
+                                {t.lastVerify.sandboxed && (
+                                  <span className="pill xs gemini"><UiIconShield size={10.5} /> 沙箱隔离执行</span>
+                                )}
                                 {t.lastVerify.command && (
                                   <span className="muted" style={{ fontFamily: "var(--mono)", fontSize: 11.5 }}>
                                     {t.lastVerify.command}
@@ -3757,10 +4045,36 @@ export function AppView() {
             <div className="row-between">
               <div className="row">
                 <span className="section-title">本项目 GPT 线程 ({sortedActiveThreads.length})</span>
-                <span className="pill codex">并发上限 {effectiveCfg.maxParallelCodex ?? 4}</span>
-                <span className="muted" style={{ fontSize: 11.5 }}>运行中与最新线程自动置顶 · 点步骤展开详细思考/命令/图片/产物预览</span>
+                <span className="pill xs codex">并发上限 {effectiveCfg.maxParallelCodex ?? 4}</span>
+                {historicalRuns.length > 0 && (
+                  <span className="pill xs todo">历史可续 {historicalRuns.length}</span>
+                )}
               </div>
-              <div className="row">
+              <div className="row" style={{ gap: 6 }}>
+                {(sortedActiveThreads.length > 0 || historicalRuns.length > 0) && (
+                  <div className="flow-seg" role="group" aria-label="编队视图">
+                    <button
+                      type="button"
+                      className={squadViewMode === "radar" ? "active" : ""}
+                      onClick={() => setSquadViewMode("radar")}
+                      title="三态紧凑雷达（置顶 / 运行中 / 已沉淀）+ 详情检视"
+                    >
+                      <span className="row" style={{ gap: 4 }}>
+                        <UiIconColumns size={11.5} /> 雷达
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className={squadViewMode === "cards" ? "active" : ""}
+                      onClick={() => setSquadViewMode("cards")}
+                      title="展开全部线程卡片"
+                    >
+                      <span className="row" style={{ gap: 4 }}>
+                        <UiIconLayoutList size={11.5} /> 卡片
+                      </span>
+                    </button>
+                  </div>
+                )}
                 {activeProject && sortedActiveThreads.length > 0 && (
                   <button
                     type="button"
@@ -3769,16 +4083,16 @@ export function AppView() {
                     onClick={relayGptDigestToSwarm}
                     title="汇总当前 GPT 线程进展、产出文件与图片，一键同步给 Antigravity Swarm 留言板"
                   >
-                    <IconSend /> 同步给 Gemini Swarm
+                    <IconSend /> 同步 Swarm
                     {(state?.unreadSwarmEventCount ?? 0) > 0 && (
-                      <span className="pill done" style={{ fontSize: 10, padding: "1px 5px" }}>
-                        {state!.unreadSwarmEventCount} 条未读
+                      <span className="pill xs done">
+                        {state!.unreadSwarmEventCount} 未读
                       </span>
                     )}
                   </button>
                 )}
                 <button className="btn sm primary" onClick={() => setShowSquadDrawer((v) => !v)}>
-                  {showSquadDrawer ? "收起启动台" : "+ 多开 / 启动 Subagent"}
+                  {showSquadDrawer ? "收起启动台" : "+ 启动 Subagent"}
                 </button>
               </div>
             </div>
@@ -3812,8 +4126,8 @@ export function AppView() {
                   <div className="row" style={{ gap: 6 }}>
                     <span className="muted" style={{ fontSize: 11 }}>跨模型文件写锁：</span>
                     {state.swarm.fileLocks.slice(0, 6).map((lk) => (
-                      <span key={lk.relPath} className="pill todo" style={{ fontSize: 10.5, fontFamily: "var(--mono)" }}>
-                        🔒 {lk.relPath} ({lk.ownerName})
+                      <span key={lk.relPath} className="pill xs todo" style={{ fontFamily: "var(--mono)" }}>
+                        <UiIconLock size={10} /> {lk.relPath} ({lk.ownerName})
                       </span>
                     ))}
                   </div>
@@ -3974,15 +4288,17 @@ export function AppView() {
               </div>
             )}
 
-            {sortedActiveThreads.length === 0 ? (
+            {sortedActiveThreads.length === 0 && historicalRuns.length === 0 ? (
               <div className="empty-state">
-                <div className="section-title">当前项目暂无活跃 GPT Subagent</div>
-                <div className="muted">点击上方「+ 多开 / 启动 Subagent」，或在任务看板点「一键智能调度本波次」。</div>
+                <div className="section-title">当前项目暂无 GPT Subagent</div>
+                <div className="muted">点击上方「+ 启动 Subagent」，或在调度看板点「智能调度本波次」。</div>
               </div>
-            ) : (
-              sortedActiveThreads.map((t, idx) => {
+            ) : (() => {
+              const pinnedSetLocal = new Set(pinnedThreadIds);
+              const renderLiveThreadCard = (t: ThreadSnapshot, idx: number, forceExpand = false) => {
                 const isLive = t.status === "running" || t.status === "waiting_approval";
-                const isExpanded = isLive || Boolean(expandedThreads[t.threadId]);
+                const isExpanded = forceExpand || isLive || Boolean(expandedThreads[t.threadId]);
+                const isPinned = pinnedSetLocal.has(t.threadId);
                 const timeStr = t.updatedAt ? new Date(t.updatedAt).toLocaleTimeString() : "";
                 return (
                   <div
@@ -3991,26 +4307,35 @@ export function AppView() {
                     className={`card stagger ${t.status === "running" ? "running-card" : ""}`}
                   >
                     <div className="card-head">
-                      <div>
-                        <div className="row">
+                      <div style={{ minWidth: 0 }}>
+                        <div className="row" style={{ gap: 6 }}>
                           <div className="section-title">{t.role}</div>
-                          {idx === 0 && <span className="pill gemini" style={{ fontSize: 10 }}>最新</span>}
+                          {idx === 0 && <span className="pill xs gemini">最新</span>}
+                          {t.taskId && <span className="pill xs todo">{t.taskId}</span>}
                         </div>
-                        <div className="muted" style={{ fontFamily: "var(--mono)", fontSize: 11.5 }}>
+                        <div className="muted" style={{ fontFamily: "var(--mono)", fontSize: 11 }}>
                           {t.threadId.slice(0, 12)} · {t.model ?? "默认"}{t.effort ? ` (${t.effort})` : ""}{timeStr ? ` · ${timeStr}` : ""}
                         </div>
                       </div>
-                      <div className="row">
-                        {!isLive && (t.latestOutput || t.reasoningSummary) && (
+                      <div className="row" style={{ gap: 5 }}>
+                        <button
+                          type="button"
+                          className={`btn xs icon-only ${isPinned ? "primary" : "ghost"}`}
+                          onClick={() => togglePinThread(t.threadId)}
+                          title={isPinned ? "取消置顶" : "置顶该线程"}
+                        >
+                          <UiIconPin size={11.5} />
+                        </button>
+                        {!forceExpand && !isLive && (t.latestOutput || t.reasoningSummary) && (
                           <button
                             type="button"
-                            className="btn sm ghost"
+                            className="btn xs ghost"
                             onClick={() => setExpandedThreads((p) => ({ ...p, [t.threadId]: !isExpanded }))}
                           >
-                            {isExpanded ? "收起详情" : "展开完整输出"}
+                            {isExpanded ? "收起详情" : "展开输出"}
                           </button>
                         )}
-                        <span className={`pill ${t.status}`}>
+                        <span className={`pill xs ${t.status}`}>
                           <span className={`dot ${t.status === "running" ? "pulse" : ""}`} />
                           {t.status}
                         </span>
@@ -4024,13 +4349,13 @@ export function AppView() {
                     )}
                     {isExpanded && t.reasoningSummary && (
                       <div>
-                        <div className="muted" style={{ marginBottom: 4 }}>公开推理摘要</div>
+                        <div className="kicker" style={{ marginBottom: 4 }}>公开推理摘要</div>
                         <pre className="code-block">{t.reasoningSummary}</pre>
                       </div>
                     )}
                     {isExpanded && t.latestOutput && (
                       <div>
-                        <div className="muted" style={{ marginBottom: 4 }}>最新输出</div>
+                        <div className="kicker" style={{ marginBottom: 4 }}>最新输出</div>
                         <pre className="code-block">{t.latestOutput}</pre>
                       </div>
                     )}
@@ -4040,99 +4365,86 @@ export function AppView() {
                         {t.subAgents.map((sa) => (
                           <div key={sa.id} className="row-between">
                             <div className="row">
-                              <span className="pill codex">{sa.tool}</span>
+                              <span className="pill xs codex">{sa.tool}</span>
                               {sa.model && <span className="muted" style={{ fontFamily: "var(--mono)" }}>{sa.model}</span>}
                               {sa.prompt && <span className="muted">{sa.prompt.slice(0, 80)}</span>}
                             </div>
-                            <span className={`pill ${sa.status}`}>{sa.status}</span>
+                            <span className={`pill xs ${sa.status}`}>{sa.status}</span>
                           </div>
                         ))}
                       </div>
                     )}
-                    {/* Inspected Images Strip (What images GPT opened/looked at) */}
+                    {/* Inspected Images Strip */}
                     {t.inspectedImages && t.inspectedImages.length > 0 && (
                       <div className="row" style={{ padding: "6px 8px", borderRadius: 8, background: "var(--indigo-soft)", gap: 6 }}>
-                        <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--indigo)" }}>
-                          🖼️ GPT 查看过的图片 ({t.inspectedImages.length})：
+                        <span className="row" style={{ fontSize: 11.5, fontWeight: 600, color: "var(--indigo)", gap: 4 }}>
+                          <UiIconImage size={12.5} /> 已查看图片 ({t.inspectedImages.length})
                         </span>
                         {t.inspectedImages.map((img) => {
                           const base = img.split("/").pop() || img;
                           return (
-                            <button
-                              key={img}
-                              type="button"
-                              className="btn sm"
-                              style={{ padding: "2px 8px", fontSize: 11.5 }}
-                              onClick={() => openArtifactPreview(img)}
-                            >
-                              👁️ {base}
+                            <button key={img} type="button" className="btn xs" onClick={() => openArtifactPreview(img)}>
+                              <UiIconEye size={11} /> {base}
                             </button>
                           );
                         })}
                       </div>
                     )}
 
-                    {/* Produced Deliverables Strip (PPT / Word / TeX / PDF / Images / Tables) */}
+                    {/* Produced Deliverables Strip */}
                     {t.producedArtifacts && t.producedArtifacts.length > 0 && (
                       <div className="row" style={{ padding: "6px 8px", borderRadius: 8, background: "var(--emerald-soft)", gap: 6 }}>
-                        <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--emerald)" }}>
-                          📦 本线程产出文件 ({t.producedArtifacts.length})：
+                        <span className="row" style={{ fontSize: 11.5, fontWeight: 600, color: "var(--emerald)", gap: 4 }}>
+                          <UiIconPackage size={12.5} /> 产出文件 ({t.producedArtifacts.length})
                         </span>
-                        {t.producedArtifacts.map((art) => {
-                          const meta = CATEGORY_BADGE[art.category] ?? CATEGORY_BADGE.other;
-                          return (
-                            <div key={art.path} className="row" style={{ gap: 3 }}>
-                              <button
-                                type="button"
-                                className="btn sm"
-                                style={{ padding: "2px 8px", fontSize: 11.5 }}
-                                onClick={() => openArtifactPreview(art.path)}
-                                title={`内置预览 ${art.path}`}
-                              >
-                                {meta.icon} 预览 {art.name}
-                              </button>
-                              <button
-                                type="button"
-                                className="btn sm ghost"
-                                style={{ padding: "2px 5px", fontSize: 11 }}
-                                onClick={() => openWorkspaceFile(art.path)}
-                                title="在侧栏打开原文件"
-                              >
-                                <IconFile />
-                              </button>
-                            </div>
-                          );
-                        })}
+                        {t.producedArtifacts.map((art) => (
+                          <div key={art.path} className="row" style={{ gap: 2 }}>
+                            <button
+                              type="button"
+                              className="btn xs"
+                              onClick={() => openArtifactPreview(art.path)}
+                              title={`内置预览与批注 ${art.path}`}
+                            >
+                              <CategoryIcon category={art.category} size={11} /> {art.name}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn xs ghost icon-only"
+                              onClick={() => openWorkspaceFile(art.path)}
+                              title="在侧栏打开原文件"
+                            >
+                              <IconFile />
+                            </button>
+                          </div>
+                        ))}
                       </div>
                     )}
 
-                    {/* Codex-Style Interactive Execution & Thinking Step Timeline */}
+                    {/* Foldable Execution & Thinking Step Timeline */}
                     {t.activities.length > 0 && (
-                      <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                      <div className="list" style={{ gap: 5 }}>
                         <div className="row-between">
-                          <span className="muted" style={{ fontWeight: 600, fontSize: 11.5 }}>
-                            详细思考与执行轨迹（共 {t.activities.length} 步 · 点击展开命令输出 / Diff / 思考全文）
-                          </span>
+                          <span className="kicker">执行轨迹 ({t.activities.length} 步 · 点开可审查与行级批注 Diff)</span>
                         </div>
                         <div className="trace-list">
                           {[...t.activities].reverse().slice(0, isExpanded ? 30 : 5).map((act) => {
                             const key = `${t.threadId}:${act.id}`;
                             const openStep = Boolean(expandedActivityKey[key]);
                             const detail = activityDetails[key];
-                            const typeMeta: Record<string, { icon: string; label: string; cls: string }> = {
-                              reasoning: { icon: "💭", label: "思考", cls: "gemini" },
-                              command: { icon: "⚡", label: "命令", cls: "codex" },
-                              file: { icon: "✏️", label: "改文件", cls: "done" },
-                              image_view: { icon: "🖼️", label: "看图片", cls: "gemini" },
-                              image_gen: { icon: "🎨", label: "生成图", cls: "done" },
-                              search: { icon: "🔍", label: "搜索", cls: "todo" },
-                              mcp: { icon: "🔧", label: "工具", cls: "todo" },
-                              plan: { icon: "📋", label: "计划", cls: "gemini" },
-                              subagent: { icon: "🤖", label: "子代理", cls: "codex" },
-                              steer: { icon: "🧭", label: "插话", cls: "awaiting_human" },
-                              approval: { icon: "🛡️", label: "审批", cls: "awaiting_human" },
+                            const typeMeta: Record<string, { label: string; cls: string }> = {
+                              reasoning: { label: "思考", cls: "gemini" },
+                              command: { label: "命令", cls: "codex" },
+                              file: { label: "改文件", cls: "done" },
+                              image_view: { label: "看图片", cls: "gemini" },
+                              image_gen: { label: "生成图", cls: "done" },
+                              search: { label: "搜索", cls: "todo" },
+                              mcp: { label: "工具", cls: "todo" },
+                              plan: { label: "计划", cls: "gemini" },
+                              subagent: { label: "子代理", cls: "codex" },
+                              steer: { label: "插话", cls: "awaiting_human" },
+                              approval: { label: "审批", cls: "awaiting_human" },
                             };
-                            const tm = typeMeta[act.type] ?? { icon: "•", label: act.type, cls: "todo" };
+                            const tm = typeMeta[act.type] ?? { label: act.type, cls: "todo" };
                             return (
                               <div key={act.id} className="trace-item">
                                 <button
@@ -4140,40 +4452,40 @@ export function AppView() {
                                   className="trace-head"
                                   onClick={() => toggleActivityDetail(t.threadId, act)}
                                 >
-                                  <span className={`pill ${tm.cls}`} style={{ fontSize: 10, padding: "1px 6px" }}>
-                                    {tm.icon} {tm.label}
+                                  <span className={`pill xs ${tm.cls}`}>
+                                    <ActivityIcon type={act.type} size={10.5} /> {tm.label}
                                   </span>
                                   <span className="trace-title" title={act.title}>{act.title}</span>
                                   {act.imagePath && (
                                     <span
-                                      className="pill gemini"
-                                      style={{ fontSize: 10, cursor: "pointer" }}
+                                      className="pill xs gemini"
+                                      style={{ cursor: "pointer" }}
                                       onClick={(e) => {
                                         e.stopPropagation();
                                         openArtifactPreview(act.imagePath!);
                                       }}
                                     >
-                                      👁️ 看图
+                                      <UiIconEye size={10} /> 看图
                                     </span>
                                   )}
                                   {act.detail && <span className="muted" style={{ fontSize: 10.5, fontFamily: "var(--mono)" }}>{act.detail}</span>}
-                                  <span className={`pill ${act.status}`} style={{ fontSize: 10, padding: "1px 6px" }}>{act.status}</span>
+                                  <span className={`pill xs ${act.status}`}>{act.status}</span>
                                 </button>
                                 {openStep && (
                                   <div className="trace-detail-box">
                                     {act.imagePath && (
                                       <div className="row-between">
                                         <span className="muted" style={{ fontFamily: "var(--mono)", fontSize: 11 }}>{act.imagePath}</span>
-                                        <button type="button" className="btn sm primary" onClick={() => openArtifactPreview(act.imagePath!)}>
-                                          🖼️ 预览该图片
+                                        <button type="button" className="btn xs primary" onClick={() => openArtifactPreview(act.imagePath!)}>
+                                          <UiIconImage size={11} /> 预览图片
                                         </button>
                                       </div>
                                     )}
                                     {act.paths && act.paths.length > 0 && (
                                       <div className="row" style={{ gap: 4 }}>
                                         {act.paths.map((fp) => (
-                                          <button key={fp} type="button" className="btn sm" onClick={() => openArtifactPreview(fp)}>
-                                            👁️ 预览 {fp.split("/").pop()}
+                                          <button key={fp} type="button" className="btn xs" onClick={() => openArtifactPreview(fp)}>
+                                            <UiIconEye size={11} /> {fp.split("/").pop()}
                                           </button>
                                         ))}
                                       </div>
@@ -4190,7 +4502,15 @@ export function AppView() {
                                       <pre className="code-block" style={{ maxHeight: 200 }}>{detail.output}</pre>
                                     )}
                                     {detail?.diff && (
-                                      <pre className="code-block" style={{ maxHeight: 220 }}>{detail.diff}</pre>
+                                      <AnnotatableDiff
+                                        diff={detail.diff}
+                                        fallbackPath={act.paths?.[0] || "change.diff"}
+                                        maxHeight={240}
+                                        suggestedThreadId={t.threadId}
+                                        annotations={reviewAnnotations}
+                                        onAddAnnotation={addReviewAnnotation}
+                                        onRemoveAnnotation={removeReviewAnnotation}
+                                      />
                                     )}
                                     {detail?.revisedPrompt && (
                                       <div className="muted" style={{ fontSize: 11.5 }}>提示词：{detail.revisedPrompt}</div>
@@ -4211,66 +4531,260 @@ export function AppView() {
                       <input
                         type="text"
                         style={{ flex: 1 }}
-                        placeholder="实时插话纠偏 (Steer) 或追加返工指令（回车发送）..."
+                        placeholder="实时插话纠偏或返工指令（Enter / Cmd+Enter 发送，草稿自动保存）..."
                         value={steerInputs[t.threadId] ?? ""}
                         onChange={(e) => setSteerInputs((p) => ({ ...p, [t.threadId]: e.target.value }))}
                         onKeyDown={(e) => {
-                          if (e.key === "Enter" && !e.shiftKey && (steerInputs[t.threadId] ?? "").trim()) {
+                          if ((e.key === "Enter" && !e.shiftKey) && (steerInputs[t.threadId] ?? "").trim()) {
                             e.preventDefault();
                             steerCodex(t.threadId);
                           }
                         }}
                       />
                       <button
-                        className="btn primary"
+                        className="btn sm primary"
                         disabled={loading || !(steerInputs[t.threadId] ?? "").trim()}
                         onClick={() => steerCodex(t.threadId)}
                       >
                         <IconSend /> 发送
                       </button>
                       {t.status === "running" && (
-                        <button className="btn rose" disabled={loading} onClick={() => controlCodex("interrupt", { threadId: t.threadId })}>中断</button>
+                        <button className="btn sm rose" disabled={loading} onClick={() => controlCodex("interrupt", { threadId: t.threadId })}>中断</button>
                       )}
                     </div>
                   </div>
                 );
-              })
-            )}
+              };
 
-            {historicalRuns.length > 0 && (
-              <div className="card subtle">
-                <div>
-                  <div className="section-title">历史线程 · 断点续传 ({historicalRuns.length})</div>
-                  <div className="muted">通过官方 thread/resume 跨天无损续接原上下文</div>
-                </div>
-                {historicalRuns.slice(0, 8).map((r) => (
-                  <div key={r.threadId} className="card" style={{ padding: 10 }}>
-                    <div className="row-between">
-                      <div className="row">
-                        <strong style={{ fontSize: 12.5 }}>{r.role}</strong>
-                        <span className="muted" style={{ fontFamily: "var(--mono)", fontSize: 11 }}>
-                          {r.threadId.slice(0, 12)} · {r.model ?? "默认"}{r.effort ? ` (${r.effort})` : ""}
-                        </span>
+              if (squadViewMode === "cards") {
+                return (
+                  <>
+                    {sortedActiveThreads.map((t, idx) => renderLiveThreadCard(t, idx, false))}
+                    {historicalRuns.length > 0 && (
+                      <div className="card subtle">
+                        <div>
+                          <div className="section-title">历史线程 · 断点续传 ({historicalRuns.length})</div>
+                          <div className="muted">通过官方 thread/resume 跨天无损续接原上下文</div>
+                        </div>
+                        {historicalRuns.slice(0, 10).map((r) => (
+                          <div key={r.threadId} className="card" style={{ padding: 10 }}>
+                            <div className="row-between">
+                              <div className="row">
+                                <strong style={{ fontSize: 12.5 }}>{r.role}</strong>
+                                <span className="muted" style={{ fontFamily: "var(--mono)", fontSize: 11 }}>
+                                  {r.threadId.slice(0, 12)} · {r.model ?? "默认"}{r.effort ? ` (${r.effort})` : ""}
+                                </span>
+                              </div>
+                              <span className={`pill xs ${r.status}`}>{r.status}</span>
+                            </div>
+                            {r.finalOutput && <pre className="code-block" style={{ maxHeight: 85 }}>{r.finalOutput.slice(0, 340)}</pre>}
+                            <div className="row">
+                              <input
+                                type="text"
+                                style={{ flex: 1 }}
+                                placeholder="输入续接指令恢复此线程（草稿自动保存）..."
+                                value={resumeInputs[r.threadId] ?? ""}
+                                onChange={(e) => setResumeInputs((p) => ({ ...p, [r.threadId]: e.target.value }))}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter" && !e.shiftKey && (resumeInputs[r.threadId] ?? "").trim()) {
+                                    e.preventDefault();
+                                    resumeHistoricalThread(r.threadId, r.cwd);
+                                  }
+                                }}
+                              />
+                              <button className="btn sm primary" disabled={loading || !(resumeInputs[r.threadId] ?? "").trim()} onClick={() => resumeHistoricalThread(r.threadId, r.cwd)}>
+                                <IconPlay /> 续接
+                              </button>
+                            </div>
+                          </div>
+                        ))}
                       </div>
-                      <span className={`pill ${r.status}`}>{r.status}</span>
+                    )}
+                  </>
+                );
+              }
+
+              // T3 Code-inspired Three-State Compact Squad Radar (Pinned / Active / Settled)
+              type RadarItem =
+                | { kind: "live"; id: string; role: string; status: string; model: string | null; effort: string | null; taskId: string | null; updatedAt: string; thread: ThreadSnapshot; idx: number }
+                | { kind: "hist"; id: string; role: string; status: string; model: string | null; effort: string | null; taskId: string | null; updatedAt: string; run: DashboardState["runs"][number] };
+
+              const allRadar: RadarItem[] = [
+                ...sortedActiveThreads.map((t, idx): RadarItem => ({
+                  kind: "live",
+                  id: t.threadId,
+                  role: t.role,
+                  status: t.status,
+                  model: t.model,
+                  effort: t.effort,
+                  taskId: t.taskId,
+                  updatedAt: t.updatedAt,
+                  thread: t,
+                  idx,
+                })),
+                ...historicalRuns.slice(0, 16).map((r): RadarItem => ({
+                  kind: "hist",
+                  id: r.threadId,
+                  role: r.role,
+                  status: r.status,
+                  model: r.model,
+                  effort: r.effort,
+                  taskId: r.taskId,
+                  updatedAt: r.updatedAt,
+                  run: r,
+                })),
+              ];
+
+              const pinnedItems = allRadar.filter((it) => pinnedSetLocal.has(it.id));
+              const activeItems = allRadar.filter(
+                (it) => !pinnedSetLocal.has(it.id) && (it.status === "running" || it.status === "waiting_approval")
+              );
+              const settledItems = allRadar.filter(
+                (it) => !pinnedSetLocal.has(it.id) && it.status !== "running" && it.status !== "waiting_approval"
+              );
+
+              const focused =
+                allRadar.find((it) => it.id === selectedRadarThreadId) ??
+                activeItems[0] ??
+                pinnedItems[0] ??
+                allRadar[0] ??
+                null;
+
+              const dotColor = (st: string) =>
+                st === "running"
+                  ? "var(--emerald)"
+                  : st === "waiting_approval"
+                    ? "var(--amber)"
+                    : st === "failed" || st === "interrupted"
+                      ? "var(--rose)"
+                      : "var(--text-faint)";
+
+              const renderRadarGroup = (title: string, items: RadarItem[]) => {
+                if (items.length === 0) return null;
+                return (
+                  <div className="list" style={{ gap: 2 }}>
+                    <div className="radar-group-label">
+                      <span>{title}</span>
+                      <span>{items.length}</span>
                     </div>
-                    {r.finalOutput && <pre className="code-block" style={{ maxHeight: 85 }}>{r.finalOutput.slice(0, 340)}</pre>}
-                    <div className="row">
-                      <input
-                        type="text"
-                        style={{ flex: 1 }}
-                        placeholder="输入续接指令恢复此线程..."
-                        value={resumeInputs[r.threadId] ?? ""}
-                        onChange={(e) => setResumeInputs((p) => ({ ...p, [r.threadId]: e.target.value }))}
-                      />
-                      <button className="btn sm primary" disabled={loading || !(resumeInputs[r.threadId] ?? "").trim()} onClick={() => resumeHistoricalThread(r.threadId, r.cwd)}>
-                        <IconPlay /> 续接
-                      </button>
-                    </div>
+                    {items.map((it) => {
+                      const isSel = focused?.id === it.id;
+                      const isPin = pinnedSetLocal.has(it.id);
+                      const hasDraft = Boolean((it.kind === "live" ? steerInputs[it.id] : resumeInputs[it.id])?.trim());
+                      const artCount = it.kind === "live" ? (it.thread.producedArtifacts?.length ?? 0) : 0;
+                      return (
+                        <div
+                          key={it.id}
+                          role="button"
+                          tabIndex={0}
+                          className={`radar-row ${isSel ? "selected" : ""}`}
+                          onClick={() => setSelectedRadarThreadId(it.id)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              setSelectedRadarThreadId(it.id);
+                            }
+                          }}
+                        >
+                          <span
+                            className={`dot ${it.status === "running" ? "pulse" : ""}`}
+                            style={{ color: dotColor(it.status), flexShrink: 0 }}
+                          />
+                          <div className="radar-row-main">
+                            <span className="radar-row-title">
+                              {it.role}
+                              {it.taskId ? ` · ${it.taskId}` : ""}
+                            </span>
+                            <span className="radar-row-meta">
+                              {it.id.slice(0, 7)} · {it.model ?? "默认"}
+                              {artCount > 0 ? ` · ${artCount}产物` : ""}
+                              {it.kind === "hist" ? " · 历史" : ""}
+                            </span>
+                          </div>
+                          {hasDraft && <span className="radar-draft-badge">草稿</span>}
+                          <button
+                            type="button"
+                            className={`radar-pin-btn ${isPin ? "pinned" : ""}`}
+                            title={isPin ? "取消置顶" : "置顶线程"}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              togglePinThread(it.id);
+                            }}
+                          >
+                            <UiIconPin size={11.5} />
+                          </button>
+                        </div>
+                      );
+                    })}
                   </div>
-                ))}
-              </div>
-            )}
+                );
+              };
+
+              return (
+                <div className="radar-shell">
+                  <div className="radar-sidebar">
+                    {renderRadarGroup("置顶 · Pinned", pinnedItems)}
+                    {renderRadarGroup("活跃 · Active", activeItems)}
+                    {renderRadarGroup("已沉淀 · Settled", settledItems)}
+                  </div>
+                  <div style={{ minWidth: 0 }}>
+                    {focused?.kind === "live" ? (
+                      renderLiveThreadCard(focused.thread, focused.idx, true)
+                    ) : focused?.kind === "hist" ? (
+                      <div className="card">
+                        <div className="card-head">
+                          <div>
+                            <div className="row" style={{ gap: 6 }}>
+                              <div className="section-title">{focused.run.role}</div>
+                              <span className="pill xs todo">历史可续接</span>
+                              {focused.run.taskId && <span className="pill xs gemini">{focused.run.taskId}</span>}
+                            </div>
+                            <div className="muted" style={{ fontFamily: "var(--mono)", fontSize: 11 }}>
+                              {focused.run.threadId} · {focused.run.model ?? "默认"}{focused.run.effort ? ` (${focused.run.effort})` : ""}
+                            </div>
+                          </div>
+                          <span className={`pill xs ${focused.run.status}`}>{focused.run.status}</span>
+                        </div>
+                        {focused.run.lastSummary && (
+                          <div>
+                            <div className="kicker" style={{ marginBottom: 4 }}>摘要</div>
+                            <pre className="code-block" style={{ maxHeight: 160 }}>{focused.run.lastSummary}</pre>
+                          </div>
+                        )}
+                        {focused.run.finalOutput && (
+                          <div>
+                            <div className="kicker" style={{ marginBottom: 4 }}>最终输出节选</div>
+                            <pre className="code-block" style={{ maxHeight: 240 }}>{focused.run.finalOutput}</pre>
+                          </div>
+                        )}
+                        <div className="row">
+                          <input
+                            type="text"
+                            style={{ flex: 1 }}
+                            placeholder="通过 thread/resume 无损续接此历史线程（Enter 发送，草稿自动保存）..."
+                            value={resumeInputs[focused.run.threadId] ?? ""}
+                            onChange={(e) => setResumeInputs((p) => ({ ...p, [focused.run.threadId]: e.target.value }))}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" && !e.shiftKey && (resumeInputs[focused.run.threadId] ?? "").trim()) {
+                                e.preventDefault();
+                                resumeHistoricalThread(focused.run.threadId, focused.run.cwd);
+                              }
+                            }}
+                          />
+                          <button
+                            className="btn sm primary"
+                            disabled={loading || !(resumeInputs[focused.run.threadId] ?? "").trim()}
+                            onClick={() => resumeHistoricalThread(focused.run.threadId, focused.run.cwd)}
+                          >
+                            <IconPlay /> 续接线程
+                          </button>
+                        </div>
+                      </div>
+                    ) : null}
+                  </div>
+                </div>
+              );
+            })()}
           </div>
         )}
 
@@ -4434,25 +4948,23 @@ export function AppView() {
                     {wsInspect?.deliverables && wsInspect.deliverables.length > 0 && (
                       <div className="card subtle" style={{ padding: "8px 10px", gap: 6 }}>
                         <div className="row-between">
-                          <span style={{ fontWeight: 600, fontSize: 12 }}>📦 近期产出文件（PPT / Word / PDF / TeX / 图表）</span>
-                          <span className="muted" style={{ fontSize: 11 }}>点击直接预览</span>
+                          <span className="row" style={{ fontWeight: 600, fontSize: 12, gap: 5 }}>
+                            <UiIconPackage size={13} /> 近期产出文件（PPT / Word / PDF / TeX / 图表）
+                          </span>
+                          <span className="muted" style={{ fontSize: 11 }}>点击预览与批注</span>
                         </div>
                         <div className="row" style={{ gap: 5, maxHeight: 105, overflow: "auto" }}>
-                          {wsInspect.deliverables.slice(0, 14).map((d) => {
-                            const meta = CATEGORY_BADGE[d.category] ?? CATEGORY_BADGE.other;
-                            return (
-                              <button
-                                key={d.path}
-                                type="button"
-                                className="btn sm"
-                                style={{ padding: "3px 8px", fontSize: 11.5 }}
-                                onClick={() => openArtifactPreview(d.path)}
-                                title={d.relPath}
-                              >
-                                {meta.icon} {d.name}
-                              </button>
-                            );
-                          })}
+                          {wsInspect.deliverables.slice(0, 14).map((d) => (
+                            <button
+                              key={d.path}
+                              type="button"
+                              className="btn xs"
+                              onClick={() => openArtifactPreview(d.path)}
+                              title={d.relPath}
+                            >
+                              <CategoryIcon category={d.category} size={11.5} /> {d.name}
+                            </button>
+                          ))}
                         </div>
                       </div>
                     )}
@@ -4556,10 +5068,10 @@ export function AppView() {
                         <div className="card subtle" style={{ padding: 12, marginBottom: 4 }}>
                           <div className="row">
                             <select value={newMemCat} onChange={(e) => setNewMemCat(e.target.value as MemoryItemRecord["category"])}>
-                              <option value="decision">📌 已定方案（拍板的结论）</option>
-                              <option value="pitfall">⚠️ 踩过的坑（别再重犯）</option>
-                              <option value="fact">📊 数据口径（关键数字/定义）</option>
-                              <option value="convention">📏 约定规则（格式/风格要求）</option>
+                              <option value="decision">已定方案（拍板的结论）</option>
+                              <option value="pitfall">踩过的坑（别再重犯）</option>
+                              <option value="fact">数据口径（关键数字/定义）</option>
+                              <option value="convention">约定规则（格式/风格要求）</option>
                             </select>
                             <input
                               type="text"
@@ -4707,13 +5219,15 @@ export function AppView() {
                 <div className="card stagger" style={{ "--i": 2 } as React.CSSProperties}>
                   <div className="row-between">
                     <div>
-                      <div className="section-title">🔬 AI 科研实验、回归对比与参考文献核验台账 ({(state?.experiments ?? []).length})</div>
+                      <div className="section-title row" style={{ gap: 6 }}>
+                        <UiIconFlask size={14} /> AI 科研实验、回归对比与参考文献核验台账 ({(state?.experiments ?? []).length})
+                      </div>
                       <div className="muted">记录计量回归/实证实验的核心系数、样本量、可复现脚本与参考文献真实性核验状态，一键导出对比表。</div>
                     </div>
                     <div className="row">
                       {(state?.experiments?.length ?? 0) > 0 && (
                         <button className="btn sm" disabled={loading} onClick={exportResearchLedgerFromUi}>
-                          📄 导出对比台账 (.md)
+                          <UiIconFileText size={12.5} /> 导出对比台账 (.md)
                         </button>
                       )}
                       <button className="btn sm primary" onClick={() => setShowAddExp((v) => !v)}>
@@ -4744,11 +5258,11 @@ export function AppView() {
                             value={expVerdict}
                             onChange={(e) => setExpVerdict(e.target.value as ExperimentRecord["verdict"])}
                           >
-                            <option value="baseline">📌 基准回归</option>
-                            <option value="supported">✅ 支持假设</option>
-                            <option value="robustness">🛡️ 稳健性检验</option>
-                            <option value="inconclusive">⚠️ 待进一步检验</option>
-                            <option value="rejected">❌ 证伪/不显著</option>
+                            <option value="baseline">基准回归</option>
+                            <option value="supported">支持假设</option>
+                            <option value="robustness">稳健性检验</option>
+                            <option value="inconclusive">待进一步检验</option>
+                            <option value="rejected">证伪/不显著</option>
                           </select>
                         </div>
                         <div className="row">
@@ -4814,22 +5328,22 @@ export function AppView() {
                   ) : (
                     <div style={{ display: "flex", flexDirection: "column", gap: 8, maxHeight: 360, overflow: "auto" }}>
                       {(state?.experiments ?? []).map((exp) => {
-                        const verdictMap: Record<ExperimentRecord["verdict"], { label: string; cls: string }> = {
-                          supported: { label: "✅ 支持假设", cls: "done" },
-                          rejected: { label: "❌ 证伪/拒绝", cls: "rework" },
-                          inconclusive: { label: "⚠️ 待定", cls: "awaiting_human" },
-                          baseline: { label: "📌 基准", cls: "gemini" },
-                          robustness: { label: "🛡️ 稳健性", cls: "codex" },
+                        const verdictMap: Record<ExperimentRecord["verdict"], { label: string; cls: string; icon: React.ReactNode }> = {
+                          supported: { label: "支持假设", cls: "done", icon: <UiIconCheckCircle size={10.5} /> },
+                          rejected: { label: "证伪/拒绝", cls: "rework", icon: <UiIconXCircle size={10.5} /> },
+                          inconclusive: { label: "待定", cls: "awaiting_human", icon: <UiIconAlert size={10.5} /> },
+                          baseline: { label: "基准", cls: "gemini", icon: <UiIconBookmark size={10.5} /> },
+                          robustness: { label: "稳健性", cls: "codex", icon: <UiIconShield size={10.5} /> },
                         };
                         const vm = verdictMap[exp.verdict] ?? verdictMap.inconclusive;
                         return (
                           <div key={exp.id} className="card subtle" style={{ padding: "9px 11px", gap: 6 }}>
                             <div className="row-between">
                               <div className="row" style={{ gap: 6 }}>
-                                <span className="pill" style={{ fontFamily: "var(--mono)", fontSize: 10.5 }}>{exp.id}</span>
+                                <span className="pill xs" style={{ fontFamily: "var(--mono)" }}>{exp.id}</span>
                                 <strong style={{ fontSize: 12.5 }}>{exp.title}</strong>
-                                {exp.method && <span className="pill gemini">{exp.method}</span>}
-                                <span className={`pill ${vm.cls}`}>{vm.label}</span>
+                                {exp.method && <span className="pill xs gemini">{exp.method}</span>}
+                                <span className={`pill xs ${vm.cls}`}>{vm.icon} {vm.label}</span>
                               </div>
                               <span className="muted" style={{ fontSize: 11 }}>
                                 {[exp.dataset, exp.sampleSize].filter(Boolean).join(" · ") || exp.recordedBy}
@@ -4849,8 +5363,8 @@ export function AppView() {
                             {exp.artifacts.length > 0 && (
                               <div className="row" style={{ gap: 5 }}>
                                 {exp.artifacts.map((a) => (
-                                  <button key={a} className="btn sm" style={{ padding: "2px 7px", fontSize: 11 }} onClick={() => openArtifactPreview(a)}>
-                                    👁️ {a}
+                                  <button key={a} className="btn xs" onClick={() => openArtifactPreview(a)}>
+                                    <UiIconEye size={11} /> {a}
                                   </button>
                                 ))}
                               </div>
@@ -4863,8 +5377,14 @@ export function AppView() {
                                 {exp.citations.map((c) => (
                                   <div key={c.key} className="row-between" style={{ gap: 6, fontSize: 11.5 }}>
                                     <span style={{ flex: 1 }}>
-                                      <span className={`pill ${c.verified === "verified" ? "done" : c.verified === "suspicious" ? "rework" : "todo"}`} style={{ fontSize: 10, marginRight: 5 }}>
-                                        {c.verified === "verified" ? "✅ 已核验" : c.verified === "suspicious" ? "🚨 存疑" : "⏳ 待核验"}
+                                      <span className={`pill xs ${c.verified === "verified" ? "done" : c.verified === "suspicious" ? "rework" : "todo"}`} style={{ marginRight: 5 }}>
+                                        {c.verified === "verified" ? (
+                                          <><UiIconCheckCircle size={10} /> 已核验</>
+                                        ) : c.verified === "suspicious" ? (
+                                          <><UiIconAlert size={10} /> 存疑</>
+                                        ) : (
+                                          <><UiIconClock size={10} /> 待核验</>
+                                        )}
                                       </span>
                                       <strong>[{c.key}]</strong> {c.citation}
                                       {c.doi ? <span className="muted"> ({c.doi})</span> : null}
@@ -4922,6 +5442,87 @@ export function AppView() {
             )}
           </div>
         )}
+        {/* Floating Review Annotation Queue Dock (T3 Code-inspired inline chips -> 1-click rework) */}
+        {activeProject && reviewAnnotations.length > 0 && (
+          <div className="review-dock" role="region" aria-label="待发送审阅批注队列">
+            <div className="row-between">
+              <span className="row" style={{ gap: 6, fontSize: 12, fontWeight: 640 }}>
+                <UiIconCommentPlus size={13.5} />
+                <span>待发送批注队列 ({reviewAnnotations.length})</span>
+              </span>
+              <button
+                type="button"
+                className="btn xs ghost"
+                onClick={() => setReviewAnnotations([])}
+              >
+                清空队列
+              </button>
+            </div>
+            <div className="row" style={{ gap: 5 }}>
+              {reviewAnnotations.map((a) => (
+                <span key={a.id} className="review-chip" title={`${a.targetPath} (${a.location})\n意见：${a.comment}`}>
+                  <span className="review-chip-loc">
+                    {a.targetPath.split("/").pop()} · {a.location}
+                  </span>
+                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: 110 }}>
+                    {a.comment}
+                  </span>
+                  <button
+                    type="button"
+                    className="review-chip-x"
+                    onClick={() => removeReviewAnnotation(a.id)}
+                    aria-label="移除批注"
+                  >
+                    <UiIconX size={11} />
+                  </button>
+                </span>
+              ))}
+            </div>
+            <div className="row" style={{ gap: 6 }}>
+              <select
+                value={reviewTarget}
+                onChange={(e) => setReviewTarget(e.target.value)}
+                style={{ fontSize: 11.5, padding: "4px 24px 4px 8px", maxWidth: 200 }}
+                aria-label="选择返工接收目标"
+              >
+                <option value="auto">自动路由（最新 Codex / 对话）</option>
+                {sortedActiveThreads.map((t) => (
+                  <option key={t.threadId} value={`thread:${t.threadId}`}>
+                    Codex: {t.role} ({t.threadId.slice(0, 6)})
+                  </option>
+                ))}
+                {historicalRuns.slice(0, 6).map((r) => (
+                  <option key={r.threadId} value={`thread:${r.threadId}`}>
+                    续接: {r.role} ({r.threadId.slice(0, 6)})
+                  </option>
+                ))}
+                {canMessage && <option value="gemini">发送给 Antigravity Gemini</option>}
+                <option value="ledger">仅写入项目协作流</option>
+              </select>
+              <input
+                type="text"
+                style={{ flex: 1, minWidth: 140 }}
+                placeholder="补充总要求（可选，Cmd/Ctrl+Enter 打包发送）..."
+                value={reviewExtraNote}
+                onChange={(e) => setReviewExtraNote(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                    e.preventDefault();
+                    dispatchReviewAnnotations();
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="btn sm primary"
+                disabled={loading}
+                onClick={dispatchReviewAnnotations}
+              >
+                <UiIconSend size={12} /> 打包发回返工
+              </button>
+            </div>
+          </div>
+        )}
       </main>
 
       <ProjectManagerModal
@@ -4944,6 +5545,9 @@ export function AppView() {
         loading={previewLoading}
         error={previewError}
         preview={previewData}
+        annotations={reviewAnnotations}
+        onAddAnnotation={addReviewAnnotation}
+        onRemoveAnnotation={removeReviewAnnotation}
         onClose={() => setPreviewOpen(false)}
         onOpenInSidePane={(p) => openWorkspaceFile(p)}
         onPreviewAnother={(p) => openArtifactPreview(p)}

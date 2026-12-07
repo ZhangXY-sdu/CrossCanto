@@ -312,7 +312,7 @@ export function createDuoTeamServer(options: {
 
   const server = new McpServer({
     name: "duo-team",
-    version: "0.8.0",
+    version: "0.9.0",
   });
 
   // 1. Native MCP App HTML resource
