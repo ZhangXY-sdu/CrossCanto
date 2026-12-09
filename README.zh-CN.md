@@ -11,13 +11,13 @@
 </p>
 
 <p align="center">
-  <a href="./README.md">English</a> · <strong>简体中文</strong>
+  <a href="./README.md">English</a> · <strong>简体中文</strong> · <a href="./CHANGELOG.md">更新日志 (Changelog)</a>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-0.9.0-3b4cca?style=flat-square" alt="Version" />
+  <img src="https://img.shields.io/badge/Version-0.9.1-3b4cca?style=flat-square" alt="Version" />
   <img src="https://img.shields.io/badge/Extra%20API%20Cost-%240-047857?style=flat-square" alt="Zero Extra API Cost" />
-  <img src="https://img.shields.io/badge/Tests-28%20Passing%20(8--Class%20Chaos)-047857?style=flat-square" alt="28 Tests Passing" />
+  <img src="https://img.shields.io/badge/Tests-29%20Passing%20(8--Class%20Chaos)-047857?style=flat-square" alt="29 Tests Passing" />
   <img src="https://img.shields.io/badge/Multi--Agent-Gemini%20Swarm%20%C3%97%20GPT%20Codex-3b4cca?style=flat-square" alt="Hybrid Swarm" />
   <img src="https://img.shields.io/badge/MCP%20Tools-36%20Ready-0284c7?style=flat-square" alt="36 MCP Tools" />
   <img src="https://img.shields.io/badge/Node-%3E%3D22.5%20(node%3Asqlite)-339933?style=flat-square" alt="Node 22.5+" />
@@ -431,7 +431,7 @@ npm test            # 运行全部 28 项自动化测试（含 8 大类 Chaos �
 - [x] **v0.6**：VerifyGuard 沙箱验收与白名单审批 + SQLite 原子任务认领 + 规范路径/目录重叠/TTL 租约文件锁 + 事件驱动 GPT→Swarm 唤醒 + AI 科研实验与参考文献核验台账 + Git Worktree Diff 审查与冲突自动回滚合并向导
 - [x] **v0.7**：崩溃恢复与冷启对账内核 + 429/0% 额度即时熔断器与审批超时看门狗 + 8 大类 Chaos 故障注入套件（28/28 全绿）+ [真实 Dogfooding 全流程实录](./docs/case-study-dogfooding.md) + [四领域公开可复现 Benchmark 实测报告](./benchmarks/RESULTS.md) + 窄屏可点击展开 DAG 与同目录默认复用记忆
 - [x] **v0.8**：正式品牌重塑为 CrossCanto · 交鸣（「和而不同，协作求真」）+ 全新复调 Logo + Swarm 风格交互式关系图与时间轴信息流回放 + 项目管理中心（重命名 / 安全删除 / 事务级无损合并）
-- [x] **v0.9（当前版本）**：**工业级 UI 精修**——零依赖 `1.65px` 统一线性 SVG 图标库（全站去 Emoji）+ **`oklch()` 5 套感知均匀主题引擎**（跟随宿主 / 纸墨 Paper / 黑曜 Obsidian / 苍松 Grove / 鸢尾 Iris）+ **行级 Diff & PPTX/PDF/DOCX/LaTeX/图片/表格原地批注 → 悬浮 Chip 返工队列一键打回** + **三态紧凑编队雷达（`置顶 / 活跃 / 已沉淀`）与跨线程草稿持久化**
+- [x] **v0.9（当前版本 · `v0.9.1`）**：**工业级 UI 精修**——零依赖 `1.65px` 统一线性 SVG 图标库（全站去 Emoji）+ **`oklch()` 5 套感知均匀主题引擎**（跟随宿主 / 纸墨 Paper / 黑曜 Obsidian / 苍松 Grove / 鸢尾 Iris）+ **行级 Diff & PPTX/PDF/DOCX/LaTeX/图片/表格原地批注 → 悬浮 Chip 返工队列一键打回** + **三态紧凑编队雷达（`置顶 / 活跃 / 已沉淀`）与无竞态跨项目草稿持久化**（详见 [`CHANGELOG.md`](./CHANGELOG.md)）
 - [ ] **v1.0（规划中）**：Portable Handoff 跨模型无损交接包、波次前自动 Checkpoint 一键回滚、Provider Adapter / ACP 抽象与跨平台 Linux/Windows 沙箱
 
 ---

@@ -361,7 +361,7 @@ export class CodexAppServerBridge {
 
     try {
       const initRes = await this.requestRaw<{ userAgent?: string }>("initialize", {
-        clientInfo: { name: "crosscanto", version: "0.9.0" },
+        clientInfo: { name: "crosscanto", version: "0.9.1" },
         capabilities: null,
       });
       if (gen !== this.connGen || this.proc !== child) return;

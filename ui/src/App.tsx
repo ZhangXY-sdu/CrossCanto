@@ -49,24 +49,17 @@ import {
 } from "./theme/palettes";
 import { SwarmFlowGraph } from "./components/SwarmFlowGraph";
 import { ProjectManagerModal, type ProjectSummaryItem } from "./components/ProjectManagerModal";
-
-function readLocalJson<T>(key: string, fallback: T): T {
-  try {
-    const raw = window.localStorage.getItem(key);
-    if (!raw) return fallback;
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
-  }
-}
-
-function writeLocalJson(key: string, value: unknown): void {
-  try {
-    window.localStorage.setItem(key, JSON.stringify(value));
-  } catch {
-    // ignore storage quota / sandbox limits
-  }
-}
+import {
+  clearProjectDrafts,
+  createEmptyDrafts,
+  getBrowserStorage,
+  hydrateScopedDraftState,
+  loadProjectDrafts,
+  mutateScopedDraft,
+  type DraftField,
+  type ProjectDrafts,
+  type ScopedDraftState,
+} from "./state/projectDrafts";
 
 function CrossCantoMark() {
   return (
@@ -854,9 +847,12 @@ export function AppView() {
   const [notice, setNotice] = useState("");
   const [canMessage, setCanMessage] = useState(false);
 
-  const [steerInputs, setSteerInputs] = useState<Record<string, string>>({});
+  const [draftState, setDraftState] = useState<ScopedDraftState>(() => ({
+    projectId: null,
+    data: createEmptyDrafts(),
+  }));
+  const draftStateRef = useRef<ScopedDraftState>(draftState);
   const [reworkNotes, setReworkNotes] = useState<Record<string, string>>({});
-  const [resumeInputs, setResumeInputs] = useState<Record<string, string>>({});
   const [memoryDraft, setMemoryDraft] = useState("");
   const [isMemoryDirty, setIsMemoryDirty] = useState(false);
   const [newProjectPath, setNewProjectPath] = useState("");
@@ -901,7 +897,6 @@ export function AppView() {
     { id: "s1", role: "研究/方案分支 A", model: "", effort: "", sandbox: "read-only", prompt: "" },
     { id: "s2", role: "独立评审/反方 B", model: "", effort: "", sandbox: "read-only", prompt: "" },
   ]);
-  const [broadcastInput, setBroadcastInput] = useState("");
 
   // Board task creator & Custom Workflow Builder
   const [showNewTask, setShowNewTask] = useState(false);
@@ -965,13 +960,9 @@ export function AppView() {
   const [themeId, setThemeId] = useState<ThemePaletteId>(() => loadSavedTheme());
   const [showThemeMenu, setShowThemeMenu] = useState(false);
   const themeMenuRef = useRef<HTMLDivElement | null>(null);
-  const [reviewAnnotations, setReviewAnnotations] = useState<ReviewAnnotation[]>([]);
-  const [reviewExtraNote, setReviewExtraNote] = useState("");
   const [reviewTarget, setReviewTarget] = useState<string>("auto");
-  const [pinnedThreadIds, setPinnedThreadIds] = useState<string[]>([]);
   const [squadViewMode, setSquadViewMode] = useState<"radar" | "cards">("radar");
   const [selectedRadarThreadId, setSelectedRadarThreadId] = useState<string | null>(null);
-  const loadedDraftPidRef = useRef<string | null>(null);
 
   useEffect(() => {
     applyPaletteTheme(themeId);
@@ -1015,7 +1006,7 @@ export function AppView() {
   }, [tab, state?.tasks.length, state?.messages.length, state?.codex.activeThreads.length, state?.memoryItems?.length, state?.swarm?.recentRelays.length]);
 
   useEffect(() => {
-    const app = new App({ name: "CrossCanto Workbench", version: "0.9.0" }, {});
+    const app = new App({ name: "CrossCanto Workbench", version: "0.9.1" }, {});
     appRef.current = app;
 
     app.ontoolresult = (result) => {
@@ -1063,6 +1054,67 @@ export function AppView() {
   const primaryWin = subProfile?.chatgpt.quota.primary ?? null;
   const secondaryWin = subProfile?.chatgpt.quota.secondary ?? null;
   const activeProject = state?.activeProject ?? null;
+  const activeProjectId = activeProject?.id ?? null;
+  const activeProjectIdRef = useRef<string | null>(activeProjectId);
+  activeProjectIdRef.current = activeProjectId;
+
+  // Frame-0 project-scoped draft view (zero cross-project flash & zero write-effect race)
+  const fallbackDrafts = useMemo(
+    () => loadProjectDrafts(getBrowserStorage(), activeProjectId),
+    [activeProjectId]
+  );
+  const activeDrafts = draftState.projectId === activeProjectId ? draftState.data : fallbackDrafts;
+  const {
+    steerInputs,
+    resumeInputs,
+    broadcastInput,
+    pinnedThreadIds,
+    reviewAnnotations,
+    reviewExtraNote,
+  } = activeDrafts;
+
+  function updateDraftField<K extends DraftField>(
+    targetProjectId: string | null,
+    field: K,
+    updater: ProjectDrafts[K] | ((prev: ProjectDrafts[K]) => ProjectDrafts[K])
+  ) {
+    if (!targetProjectId) return;
+    const storage = getBrowserStorage();
+    const base =
+      draftStateRef.current.projectId === targetProjectId
+        ? draftStateRef.current
+        : targetProjectId === activeProjectIdRef.current
+          ? hydrateScopedDraftState(storage, targetProjectId)
+          : draftStateRef.current;
+    const next = mutateScopedDraft(storage, base, targetProjectId, field, updater);
+    draftStateRef.current = next;
+    setDraftState(next);
+  }
+
+  const setSteerInputs = (
+    updater: Record<string, string> | ((prev: Record<string, string>) => Record<string, string>),
+    pid: string | null = activeProjectIdRef.current
+  ) => updateDraftField(pid, "steerInputs", updater);
+  const setResumeInputs = (
+    updater: Record<string, string> | ((prev: Record<string, string>) => Record<string, string>),
+    pid: string | null = activeProjectIdRef.current
+  ) => updateDraftField(pid, "resumeInputs", updater);
+  const setBroadcastInput = (
+    updater: string | ((prev: string) => string),
+    pid: string | null = activeProjectIdRef.current
+  ) => updateDraftField(pid, "broadcastInput", updater);
+  const setPinnedThreadIds = (
+    updater: string[] | ((prev: string[]) => string[]),
+    pid: string | null = activeProjectIdRef.current
+  ) => updateDraftField(pid, "pinnedThreadIds", updater);
+  const setReviewAnnotations = (
+    updater: ReviewAnnotation[] | ((prev: ReviewAnnotation[]) => ReviewAnnotation[]),
+    pid: string | null = activeProjectIdRef.current
+  ) => updateDraftField(pid, "reviewAnnotations", updater);
+  const setReviewExtraNote = (
+    updater: string | ((prev: string) => string),
+    pid: string | null = activeProjectIdRef.current
+  ) => updateDraftField(pid, "reviewExtraNote", updater);
   const effectiveCfg: GlobalModelSettings = activeProject ?? state?.globalSettings ?? {
     defaultCodexModel: null,
     defaultCodexEffort: null,
@@ -1461,6 +1513,7 @@ export function AppView() {
         },
       });
       const sc = res.structuredContent as { projects?: ProjectSummaryItem[]; dashboard?: DashboardState } | undefined;
+      clearProjectDrafts(getBrowserStorage(), projectId);
       if (sc?.projects) setProjectSummaries(sc.projects);
       if (sc?.dashboard) {
         setState(sc.dashboard);
@@ -1496,6 +1549,9 @@ export function AppView() {
         },
       });
       const sc = res.structuredContent as { projects?: ProjectSummaryItem[]; dashboard?: DashboardState } | undefined;
+      if (opts.deleteSource) {
+        clearProjectDrafts(getBrowserStorage(), sourceProjectId);
+      }
       if (sc?.projects) setProjectSummaries(sc.projects);
       if (sc?.dashboard) {
         setState(sc.dashboard);
@@ -1510,47 +1566,15 @@ export function AppView() {
     }
   }
 
-  // Persist cross-thread drafts, pinned threads & staged review annotations per project
+  // Read-only hydration on project switch (writes happen strictly at mutation time scoped to explicit projectId)
   useEffect(() => {
-    const pid = activeProject?.id ?? null;
-    if (!pid || loadedDraftPidRef.current === pid) return;
-    loadedDraftPidRef.current = pid;
-    setSteerInputs(readLocalJson<Record<string, string>>(`crosscanto.drafts.steer.${pid}`, {}));
-    setResumeInputs(readLocalJson<Record<string, string>>(`crosscanto.drafts.resume.${pid}`, {}));
-    setBroadcastInput(readLocalJson<string>(`crosscanto.drafts.broadcast.${pid}`, ""));
-    setPinnedThreadIds(readLocalJson<string[]>(`crosscanto.pinnedThreads.${pid}`, []));
-    setReviewAnnotations(readLocalJson<ReviewAnnotation[]>(`crosscanto.annotations.${pid}`, []));
-  }, [activeProject?.id]);
-
-  useEffect(() => {
-    const pid = activeProject?.id;
-    if (!pid || loadedDraftPidRef.current !== pid) return;
-    writeLocalJson(`crosscanto.drafts.steer.${pid}`, steerInputs);
-  }, [activeProject?.id, steerInputs]);
-
-  useEffect(() => {
-    const pid = activeProject?.id;
-    if (!pid || loadedDraftPidRef.current !== pid) return;
-    writeLocalJson(`crosscanto.drafts.resume.${pid}`, resumeInputs);
-  }, [activeProject?.id, resumeInputs]);
-
-  useEffect(() => {
-    const pid = activeProject?.id;
-    if (!pid || loadedDraftPidRef.current !== pid) return;
-    writeLocalJson(`crosscanto.drafts.broadcast.${pid}`, broadcastInput);
-  }, [activeProject?.id, broadcastInput]);
-
-  useEffect(() => {
-    const pid = activeProject?.id;
-    if (!pid || loadedDraftPidRef.current !== pid) return;
-    writeLocalJson(`crosscanto.pinnedThreads.${pid}`, pinnedThreadIds);
-  }, [activeProject?.id, pinnedThreadIds]);
-
-  useEffect(() => {
-    const pid = activeProject?.id;
-    if (!pid || loadedDraftPidRef.current !== pid) return;
-    writeLocalJson(`crosscanto.annotations.${pid}`, reviewAnnotations);
-  }, [activeProject?.id, reviewAnnotations]);
+    const hydrated = hydrateScopedDraftState(getBrowserStorage(), activeProjectId);
+    draftStateRef.current = hydrated;
+    setDraftState(hydrated);
+    setReviewTarget("auto");
+    setSelectedRadarThreadId(null);
+    setWtDiffs({});
+  }, [activeProjectId]);
 
   function addReviewAnnotation(input: Omit<ReviewAnnotation, "id" | "createdAt">) {
     const item: ReviewAnnotation = {
@@ -1578,10 +1602,13 @@ export function AppView() {
   async function dispatchReviewAnnotations() {
     const app = appRef.current;
     if (!app || !activeProject || reviewAnnotations.length === 0) return;
-    const prompt = formatAnnotationsReworkPrompt(reviewAnnotations, reviewExtraNote);
+    const originPid = activeProject.id;
+    const originRoot = activeProject.rootPath;
+    const batch = [...reviewAnnotations];
+    const prompt = formatAnnotationsReworkPrompt(batch, reviewExtraNote);
     const defaultThread =
       sortedActiveThreads[0]?.threadId ??
-      reviewAnnotations.find((a) => a.suggestedThreadId)?.suggestedThreadId ??
+      batch.find((a) => a.suggestedThreadId)?.suggestedThreadId ??
       historicalRuns[0]?.threadId ??
       null;
     const target = reviewTarget === "auto" ? (defaultThread ? `thread:${defaultThread}` : canMessage ? "gemini" : "ledger") : reviewTarget;
@@ -1593,12 +1620,12 @@ export function AppView() {
       await app.callServerTool({
         name: "team_message_post",
         arguments: {
-          project: activeProject.id,
+          project: originPid,
           fromAgent: "Human",
           toAgent: target === "gemini" ? "Gemini" : target.startsWith("thread:") ? "Codex" : "All",
           kind: "review",
           content: prompt,
-          refs: Array.from(new Set(reviewAnnotations.map((a) => a.targetPath))),
+          refs: Array.from(new Set(batch.map((a) => a.targetPath))),
         },
       });
 
@@ -1608,25 +1635,30 @@ export function AppView() {
           name: "codex_message",
           arguments: {
             threadId: tid,
-            project: activeProject.id,
-            cwd: activeProject.rootPath,
+            project: originPid,
+            cwd: originRoot,
             text: prompt,
             steerIfRunning: true,
             async: true,
           },
         });
-        setNotice(`已打包 ${reviewAnnotations.length} 条批注发回 Codex 线程 ${tid.slice(0, 8)} 返工`);
-        setTab("workers");
-        setSelectedRadarThreadId(tid);
+        setNotice(`已打包 ${batch.length} 条批注发回 Codex 线程 ${tid.slice(0, 8)} 返工`);
+        if (activeProjectIdRef.current === originPid) {
+          setTab("workers");
+          setSelectedRadarThreadId(tid);
+        }
       } else if (target === "gemini" && canMessage) {
         await sendToConversation(prompt);
-        setNotice(`已打包 ${reviewAnnotations.length} 条批注发送至 Antigravity Gemini 对话`);
+        setNotice(`已打包 ${batch.length} 条批注发送至 Antigravity Gemini 对话`);
       } else {
-        setNotice(`已将 ${reviewAnnotations.length} 条审阅批注写入项目协作流`);
-        setTab("feed");
+        setNotice(`已将 ${batch.length} 条审阅批注写入项目协作流`);
+        if (activeProjectIdRef.current === originPid) {
+          setTab("feed");
+        }
       }
-      setReviewAnnotations([]);
-      setReviewExtraNote("");
+      const sentIds = new Set(batch.map((a) => a.id));
+      setReviewAnnotations((prev) => prev.filter((a) => !sentIds.has(a.id)), originPid);
+      setReviewExtraNote("", originPid);
       await refresh();
     } catch (err) {
       setNotice(`发送批注失败: ${err instanceof Error ? err.message : String(err)}`);
@@ -1700,17 +1732,21 @@ export function AppView() {
   async function broadcastToTeam(action: "message" | "interrupt_all") {
     const app = appRef.current;
     if (!app) return;
-    if (action === "message" && !broadcastInput.trim()) return;
+    const originPid = activeProject?.id ?? null;
+    const text = broadcastInput.trim();
+    if (action === "message" && !text) return;
     setLoading(true);
     try {
       await app.callServerTool({
         name: "codex_broadcast",
         arguments:
           action === "message"
-            ? { action, project: activeProject?.id, text: broadcastInput.trim() }
-            : { action, project: activeProject?.id },
+            ? { action, project: originPid ?? undefined, text }
+            : { action, project: originPid ?? undefined },
       });
-      if (action === "message") setBroadcastInput("");
+      if (action === "message") {
+        setBroadcastInput((cur) => (cur.trim() === text ? "" : cur), originPid);
+      }
       await refresh();
       setNotice(action === "message" ? "已向全体活跃 Subagent 广播纠偏" : "已中断全部运行中的 Subagent");
     } catch (err) {
@@ -1976,6 +2012,7 @@ export function AppView() {
 
   async function steerCodex(threadId: string) {
     const app = appRef.current;
+    const originPid = activeProject?.id ?? null;
     const text = (steerInputs[threadId] ?? "").trim();
     if (!app || !text) return;
     reqSeqRef.current += 1;
@@ -1983,9 +2020,14 @@ export function AppView() {
     try {
       await app.callServerTool({
         name: "codex_message",
-        arguments: { threadId, project: activeProject?.id, text, steerIfRunning: true, async: true },
+        arguments: { threadId, project: originPid ?? undefined, text, steerIfRunning: true, async: true },
       });
-      setSteerInputs((p) => ({ ...p, [threadId]: "" }));
+      setSteerInputs((p) => {
+        if ((p[threadId] ?? "").trim() !== text) return p;
+        const copy = { ...p };
+        delete copy[threadId];
+        return copy;
+      }, originPid);
       await refresh();
       setNotice(`已向线程 ${threadId.slice(0, 8)} 实时插话`);
     } catch (err) {
@@ -1997,6 +2039,7 @@ export function AppView() {
 
   async function resumeHistoricalThread(threadId: string, cwd?: string) {
     const app = appRef.current;
+    const originPid = activeProject?.id ?? null;
     const text = (resumeInputs[threadId] ?? "").trim();
     if (!app || !text) return;
     reqSeqRef.current += 1;
@@ -2004,9 +2047,14 @@ export function AppView() {
     try {
       await app.callServerTool({
         name: "codex_message",
-        arguments: { threadId, project: activeProject?.id, text, cwd, steerIfRunning: true, async: true },
+        arguments: { threadId, project: originPid ?? undefined, text, cwd, steerIfRunning: true, async: true },
       });
-      setResumeInputs((p) => ({ ...p, [threadId]: "" }));
+      setResumeInputs((p) => {
+        if ((p[threadId] ?? "").trim() !== text) return p;
+        const copy = { ...p };
+        delete copy[threadId];
+        return copy;
+      }, originPid);
       await refresh();
       setNotice(`已续接历史线程 ${threadId.slice(0, 8)}`);
     } catch (err) {

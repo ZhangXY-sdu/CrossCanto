@@ -1,7 +1,7 @@
 {
   "name": "duo-team",
   "displayName": "CrossCanto · 交鸣",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "description": "Different minds. Better outcomes. 和而不同，协作求真 —— The open-source, subscription-native multi-agent workbench for research and engineering (formerly Duo-Team): Multi-Gemini × Multi-GPT orchestration, interactive Swarm Flow Graph, VerifyGuard sandbox, AI Research Ledger, Git Worktree Safe Merge & Project Manager.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
