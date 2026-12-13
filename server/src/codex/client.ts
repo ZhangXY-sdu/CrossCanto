@@ -35,7 +35,10 @@ export interface ActivityEntry {
     | "subagent"
     | "steer"
     | "approval"
-    | "review";
+    | "review"
+    | "sleep"
+    | "compaction"
+    | "reroute";
   title: string;
   status: string;
   detail?: string;
@@ -45,6 +48,15 @@ export interface ActivityEntry {
   imagePath?: string;
   hasDetail?: boolean;
   timestamp: string;
+}
+
+export interface ThreadTokenUsageSummary {
+  totalTokens: number;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  reasoningOutputTokens: number;
+  modelContextWindow: number | null;
 }
 
 export interface ActivityDetailRecord {
@@ -115,6 +127,11 @@ export interface ThreadSnapshot {
   inspectedImages: string[];
   producedArtifacts: ProducedArtifactInfo[];
   pendingApprovals: PendingApproval[];
+  startedAt?: string | null;
+  lastHeartbeatAt?: string | null;
+  sleepingUntil?: string | null;
+  compactionCount?: number;
+  tokenUsage?: ThreadTokenUsageSummary | null;
   updatedAt: string;
 }
 
@@ -202,6 +219,16 @@ function capHeadTail(text: string, maxChars: number): { text: string; omittedByt
   };
 }
 
+function formatDurationBrief(ms: number | null | undefined): string {
+  if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0) return "";
+  const secs = Math.round(ms / 1000);
+  if (secs < 60) return `${secs} 秒`;
+  const mins = Math.round((secs / 60) * 10) / 10;
+  if (mins < 60) return `${mins} 分钟`;
+  const hrs = Math.round((mins / 60) * 10) / 10;
+  return `${hrs} 小时`;
+}
+
 function nowIso(): string {
   return new Date().toISOString();
 }
@@ -272,6 +299,8 @@ export class CodexAppServerBridge {
   private readonly customEnv?: NodeJS.ProcessEnv;
   private readonly rpcTimeoutMs: number;
   private readonly approvalTimeoutMs: number;
+  private readonly persistentApprovalTimeoutMs: number;
+  private readonly explicitApprovalTimeoutMs: number | null;
   private readonly onThreadUpdate?: (snapshot: ThreadSnapshot) => void;
 
   constructor(options: CodexBridgeOptions = {}) {
@@ -279,10 +308,13 @@ export class CodexAppServerBridge {
     this.args = options.args ?? ["app-server", "--listen", "stdio://"];
     this.customEnv = options.env;
     this.rpcTimeoutMs = options.rpcTimeoutMs ?? 30_000;
-    const approvalTimeout = Number(options.env?.DUO_TEAM_APPROVAL_TIMEOUT_MS ?? process.env.DUO_TEAM_APPROVAL_TIMEOUT_MS ?? 600_000);
-    this.approvalTimeoutMs = Number.isFinite(approvalTimeout)
-      ? Math.max(50, Math.min(2_147_483_647, approvalTimeout))
-      : 600_000;
+    const rawApprovalEnv = options.env?.DUO_TEAM_APPROVAL_TIMEOUT_MS ?? process.env.DUO_TEAM_APPROVAL_TIMEOUT_MS;
+    const parsedOverride = rawApprovalEnv !== undefined ? Number(rawApprovalEnv) : NaN;
+    this.explicitApprovalTimeoutMs = Number.isFinite(parsedOverride)
+      ? Math.max(50, Math.min(2_147_483_647, parsedOverride))
+      : null;
+    this.approvalTimeoutMs = this.explicitApprovalTimeoutMs ?? 600_000;
+    this.persistentApprovalTimeoutMs = this.explicitApprovalTimeoutMs ?? 12 * 60 * 60 * 1000;
     this.onThreadUpdate = options.onThreadUpdate;
   }
 
@@ -361,7 +393,7 @@ export class CodexAppServerBridge {
 
     try {
       const initRes = await this.requestRaw<{ userAgent?: string }>("initialize", {
-        clientInfo: { name: "crosscanto", version: "0.9.1" },
+        clientInfo: { name: "crosscanto", version: "0.10.0" },
         capabilities: null,
       });
       if (gen !== this.connGen || this.proc !== child) return;
@@ -556,11 +588,15 @@ export class CodexAppServerBridge {
       };
       this.approvals.set(approval.id, approval);
       const thread = this.threads.get(threadId);
-      this.approvalTimers.set(approval.id, setTimeout(() => this.expireApproval(approval), this.approvalTimeoutMs).unref());
+      const isPersistent = thread?.effort?.trim().toLowerCase() === "persistent";
+      const effectiveApprovalTimeoutMs = this.explicitApprovalTimeoutMs ?? (isPersistent ? this.persistentApprovalTimeoutMs : this.approvalTimeoutMs);
+      this.approvalTimers.set(approval.id, setTimeout(() => this.expireApproval(approval), effectiveApprovalTimeoutMs).unref());
       if (thread) {
         thread.activeTurnId ??= turnId;
         thread.status = "waiting_approval";
+        thread.sleepingUntil = null;
         thread.pendingApprovals.push(approval);
+        thread.lastHeartbeatAt = approval.createdAt;
         thread.updatedAt = nowIso();
         this.pushActivity(thread, {
           id: approval.id,
@@ -633,14 +669,109 @@ export class CodexAppServerBridge {
     if (!thread) return;
 
     const ts = nowIso();
+    thread.lastHeartbeatAt = ts;
     switch (method) {
       case "turn/started": {
         const turn = (params.turn ?? {}) as Record<string, unknown>;
         thread.activeTurnId = typeof turn.id === "string" ? turn.id : thread.activeTurnId;
         thread.status = thread.pendingApprovals.length ? "waiting_approval" : "running";
+        thread.startedAt ??= ts;
+        thread.sleepingUntil = null;
         thread.lastError = null;
         thread.latestOutput = "";
         thread.reasoningSummary = "";
+        thread.updatedAt = ts;
+        break;
+      }
+      case "thread/tokenUsage/updated": {
+        const usage = (params.tokenUsage ?? {}) as Record<string, unknown>;
+        const total = (usage.total ?? usage.last ?? {}) as Record<string, unknown>;
+        const totalTokens = Number(total.totalTokens ?? 0);
+        if (Number.isFinite(totalTokens) && totalTokens >= 0) {
+          thread.tokenUsage = {
+            totalTokens,
+            inputTokens: Number(total.inputTokens ?? 0) || 0,
+            cachedInputTokens: Number(total.cachedInputTokens ?? 0) || 0,
+            outputTokens: Number(total.outputTokens ?? 0) || 0,
+            reasoningOutputTokens: Number(total.reasoningOutputTokens ?? 0) || 0,
+            modelContextWindow: typeof usage.modelContextWindow === "number" ? usage.modelContextWindow : null,
+          };
+          thread.updatedAt = ts;
+        }
+        break;
+      }
+      case "thread/compacted": {
+        thread.compactionCount = (thread.compactionCount ?? 0) + 1;
+        thread.sleepingUntil = null;
+        this.pushActivity(thread, {
+          id: `compact-${thread.compactionCount}-${Date.now()}`,
+          type: "compaction",
+          title: `上下文自动压缩（第 ${thread.compactionCount} 次）`,
+          status: "completed",
+          detail: "长程上下文已滚动整理",
+          timestamp: ts,
+        });
+        thread.updatedAt = ts;
+        break;
+      }
+      case "model/rerouted": {
+        const fromModel = typeof params.fromModel === "string" ? params.fromModel : thread.model ?? "unknown";
+        const toModel = typeof params.toModel === "string" ? params.toModel : "";
+        const reason = typeof params.reason === "string" ? params.reason : "provider_reroute";
+        if (toModel) {
+          thread.model = toModel;
+          this.pushActivity(thread, {
+            id: `reroute-${Date.now()}`,
+            type: "reroute",
+            title: `模型路由切换: ${fromModel} → ${toModel}`,
+            status: "completed",
+            detail: reason,
+            timestamp: ts,
+          });
+          thread.updatedAt = ts;
+        }
+        break;
+      }
+      case "item/fileChange/patchUpdated": {
+        const itemId = typeof params.itemId === "string" && params.itemId ? params.itemId : `patch-${Date.now()}`;
+        const changes = Array.isArray(params.changes) ? (params.changes as Array<Record<string, unknown>>) : [];
+        const paths = changes.map((c) => String(c.path ?? "")).filter(Boolean);
+        const combinedDiff = changes
+          .map((c) => {
+            const p = String(c.path ?? "");
+            const diff = typeof c.diff === "string" ? c.diff : "";
+            return diff ? `--- ${p}\n${diff}` : "";
+          })
+          .filter(Boolean)
+          .join("\n\n");
+        const capped = capHeadTail(combinedDiff, MAX_DETAIL_DIFF_CHARS);
+        const title = paths.length
+          ? `修改文件: ${paths.slice(0, 4).map((p) => path.basename(p)).join(", ")}${paths.length > 4 ? ` 等 ${paths.length} 个` : ""}`
+          : "修改工作区文件";
+        const prev = thread.activityDetails.get(itemId);
+        this.setActivityDetail(thread, itemId, {
+          id: itemId,
+          type: "file",
+          title,
+          status: prev?.status ?? "running",
+          timestamp: prev?.timestamp ?? ts,
+          paths: paths.length ? paths : prev?.paths,
+          diff: capped.text || prev?.diff,
+          omittedBytes: capped.omittedBytes,
+        });
+        this.pushActivity(thread, {
+          id: itemId,
+          type: "file",
+          title,
+          status: "running",
+          paths: paths.slice(0, 8),
+          hasDetail: Boolean(capped.text || paths.length),
+          timestamp: ts,
+        });
+        for (const p of paths) {
+          this.trackProducedArtifact(thread, p, "file_change", ts);
+        }
+        thread.sleepingUntil = null;
         thread.updatedAt = ts;
         break;
       }
@@ -983,6 +1114,7 @@ export class CodexAppServerBridge {
             timestamp: ts,
           });
         } else if (itemType === "webSearch") {
+          thread.sleepingUntil = null;
           this.pushActivity(thread, {
             id: itemId,
             type: "search",
@@ -990,6 +1122,40 @@ export class CodexAppServerBridge {
             status: isDone ? "completed" : "running",
             timestamp: ts,
           });
+        } else if (itemType === "sleep") {
+          const durationMs = typeof item.durationMs === "number" && Number.isFinite(item.durationMs) ? item.durationMs : null;
+          if (!isDone && durationMs && durationMs > 0) {
+            thread.sleepingUntil = new Date(Date.now() + durationMs).toISOString();
+          } else if (isDone) {
+            thread.sleepingUntil = null;
+          }
+          const durLabel = formatDurationBrief(durationMs);
+          this.pushActivity(thread, {
+            id: itemId,
+            type: "sleep",
+            title: durLabel ? `持久模式休眠等待 (${durLabel})` : "持久模式休眠等待",
+            status: isDone ? "completed" : "running",
+            durationMs,
+            detail: !isDone && thread.sleepingUntil ? `预计唤醒 ${new Date(thread.sleepingUntil).toLocaleTimeString()}` : undefined,
+            timestamp: ts,
+          });
+        } else if (itemType === "contextCompaction") {
+          thread.sleepingUntil = null;
+          if (isDone) {
+            thread.compactionCount = (thread.compactionCount ?? 0) + 1;
+          }
+          const seq = thread.compactionCount ?? 0;
+          this.pushActivity(thread, {
+            id: itemId,
+            type: "compaction",
+            title: isDone ? `上下文自动压缩（第 ${seq} 次）` : "正在自动压缩上下文...",
+            status: isDone ? "completed" : "running",
+            detail: "长程上下文滚动保活",
+            timestamp: ts,
+          });
+        }
+        if (itemType !== "sleep") {
+          thread.sleepingUntil = null;
         }
         thread.updatedAt = ts;
         break;
@@ -998,6 +1164,7 @@ export class CodexAppServerBridge {
         const turn = (params.turn ?? {}) as Record<string, unknown>;
         const turnStatus = String(turn.status ?? "completed");
         thread.activeTurnId = null;
+        thread.sleepingUntil = null;
         thread.lastTurnStatus = turnStatus;
         const errObj = turn.error as Record<string, unknown> | string | null | undefined;
         thread.rateLimited = isRateLimitError(errObj);
@@ -1149,6 +1316,11 @@ export class CodexAppServerBridge {
       inspectedImages: [...t.inspectedImages],
       producedArtifacts: [...t.producedArtifacts],
       pendingApprovals: [...t.pendingApprovals],
+      startedAt: t.startedAt ?? null,
+      lastHeartbeatAt: t.lastHeartbeatAt ?? t.updatedAt,
+      sleepingUntil: t.sleepingUntil ?? null,
+      compactionCount: t.compactionCount ?? 0,
+      tokenUsage: t.tokenUsage ? { ...t.tokenUsage } : null,
       updatedAt: t.updatedAt,
     };
   }
@@ -1330,6 +1502,7 @@ export class CodexAppServerBridge {
     });
 
     const threadId = startRes.thread.id;
+    const spawnedAt = nowIso();
     const internal: InternalThread = {
       threadId,
       projectId: opts.projectId ?? null,
@@ -1354,7 +1527,12 @@ export class CodexAppServerBridge {
       inspectedImages: [],
       producedArtifacts: [],
       pendingApprovals: [],
-      updatedAt: nowIso(),
+      startedAt: spawnedAt,
+      lastHeartbeatAt: spawnedAt,
+      sleepingUntil: null,
+      compactionCount: 0,
+      tokenUsage: null,
+      updatedAt: spawnedAt,
       loadedInProcess: true,
       activityDetails: new Map(),
     };
@@ -1416,6 +1594,7 @@ export class CodexAppServerBridge {
       });
 
       if (!internal) {
+        const resumedAt = nowIso();
         internal = {
           threadId: resumed.thread.id,
           projectId: opts.projectId ?? null,
@@ -1438,7 +1617,12 @@ export class CodexAppServerBridge {
           inspectedImages: [],
           producedArtifacts: [],
           pendingApprovals: [],
-          updatedAt: nowIso(),
+          startedAt: resumedAt,
+          lastHeartbeatAt: resumedAt,
+          sleepingUntil: null,
+          compactionCount: 0,
+          tokenUsage: null,
+          updatedAt: resumedAt,
           loadedInProcess: true,
           activityDetails: new Map(),
         };
@@ -1451,13 +1635,19 @@ export class CodexAppServerBridge {
       }
     }
 
+    const turnTs = nowIso();
     internal.status = "running";
+    internal.startedAt ??= turnTs;
+    internal.lastHeartbeatAt = turnTs;
+    internal.sleepingUntil = null;
+    if (opts.model) internal.model = opts.model;
+    if (opts.effort) internal.effort = opts.effort;
     internal.interruptedByUser = undefined;
     internal.rateLimited = undefined;
     internal.lastError = null;
     internal.latestOutput = "";
     internal.reasoningSummary = "";
-    internal.updatedAt = nowIso();
+    internal.updatedAt = turnTs;
     this.emitThreadUpdate(internal);
 
     await this.startTurn(internal, {

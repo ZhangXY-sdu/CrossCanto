@@ -96,7 +96,7 @@ async function fetchJsonWithTimeout<T>(url: string, timeoutMs = 12_000): Promise
   try {
     const res = await fetch(url, {
       signal: ctrl.signal,
-      headers: { "User-Agent": "duo-team/0.2.0", Accept: "application/json" },
+      headers: { "User-Agent": "CrossCanto/0.10.0", Accept: "application/json" },
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return (await res.json()) as T;

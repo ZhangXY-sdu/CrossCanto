@@ -7,6 +7,25 @@
 
 ---
 
+## [v0.10.0] - 2026-12-13
+
+### Added & Optimized（GPT-6.3-Astra + `persistent` 持久长程模式与调度引擎全面升级）
+- **原生适配 GPT-6.3-Astra 与 `persistent`（∞ 持久长程推理）**：
+  - 订阅与强度引擎（[`server/src/scheduler/subscriptions.ts`](./server/src/scheduler/subscriptions.ts)）：`EFFORT_RANK` 新增 `persistent: 7` 与 `isPersistentEffort` / `isLongHorizonEffort` 辅助判定；完整适配 Codex CLI `0.177.3` 全量 `PlanType`（精准识别 `prolite`、`promax`、`self_serve_business_prolite`、`edu_pro`、`sci_plus`、`ent26`、`hc_consumption` 等订阅档位），并为各订阅档位定义 `supportsPersistent` 与 `maxConcurrentPersistent` 配额护栏。
+  - 自适应路由引擎（[`server/src/scheduler/engine.ts`](./server/src/scheduler/engine.ts)）：高复杂度与关键路径优先路由至 **`gpt-6.3-astra`**；新增 `classifyTaskHorizon()` 识别长周期自主马拉松任务，仅在模型支持 `persistent`、订阅档位允许、剩余配额 `≥ 35%` 且未触达长程槽位上限时自动分配 `gpt-6.3-astra (persistent)`，否则安全降档并给出明确路由理由。
+- **面向数十小时连续作业的长程调度与保活优化**：
+  - **DAG 优先级排序 + 快车道槽位预留**：计算每个任务的传递下游解锁数（`computeDownstreamCounts`），按「返工修复 → 关键路径 → 最大下游解锁面」排序，并在 `claimReadyTasks` 与 `team_auto_dispatch` 中严格按优先级认领；强制限制并发 `persistent` 槽位数（`computePersistentSlotCap`，并发 `≥ 2` 时始终预留至少 1 路快车道），超出槽位的长程任务自动进入 `deferredPersistent` 排队，防止饿死常规评审与短任务。
+  - **6–72 小时滚动心跳租约保活**：SQLite 任务租约与文件锁上限提升至 **72 小时**，新增 `TeamLedger.renewTaskLease()` 与服务端 60 秒后台心跳保活器，防止连续运行数十小时的持久任务租约过期被误回收。
+  - **强度 & 休眠感知看门狗**：`getStallThresholdMs()` 按思考强度分级放宽静音阈值（`low/medium`: 5m、`high/xhigh`: 8m、`max/ultra`: 20m、`persistent`: 60m），并对正在执行 `clock.sleep` 定时等待的线程自动豁免停滞误报；健康运行中的长程线程以不扣健康分的 `long_running_active` 信息条呈现，低余量（`< 30%`）自动发出 `persistent_quota_guard` 提示。
+  - **过夜审批保护与自动异步发车**：`persistent` 线程的默认审批超时由 10 分钟放宽至 **12 小时**（仍严格遵循 `DUO_TEAM_APPROVAL_TIMEOUT_MS` 显式覆盖）；`codex_spawn` 与 `codex_message` 在 `effort="persistent"` 且省略 `async` 时自动异步返回（`persistentAutoAsync: true`、`recommendedPollSec: 120`），并自动注入「结构化计划 + 阶段落盘 + 自验闭环」长程协作协议；`codex_wait` 返回运行耗时、休眠截止、压缩次数与 Token 消耗摘要；Swarm 桥新增每 ≥10 分钟一次的 `persistent` 长程进度里程碑接力。
+- **Codex CLI `0.177.3` App-Server 协议全面对齐（[`server/src/codex/client.ts`](./server/src/codex/client.ts)）**：
+  - 完整解析并展示 `sleep`（`clock.sleep` 定时休眠）、`contextCompaction` / `thread/compacted`（长程上下文自动压缩计数）、`thread/tokenUsage/updated`（实时 Token / 上下文窗口用量）、`model/rerouted`（模型重路由）与新版 `item/fileChange/patchUpdated`（替代废弃的 `outputDelta`，保障实时 Diff 与产出文件追踪）。
+- **工作台 UI 持久长程视觉与遥测升级（[`ui/src/App.tsx`](./ui/src/App.tsx)、[`ui/src/components/Icons.tsx`](./ui/src/components/Icons.tsx)）**：
+  - 模型卡片新增 `∞ 持久` 能力标签、推理强度栏新增带无限大矢量图标的 `∞ persistent` 档位与调度保护说明条；看板图例新增 `长程槽位 / 快车道保留` 徽章；活跃线程卡片与编队雷达实时展示 `∞ 持久` 标识、已运行时长、休眠倒计时、自动压缩次数与累计 Token 用量，并支持点击 `long_running_active` 信息条直达监控。
+- **全量回归测试**：新增 [`server/src/tests/persistent-scheduling.test.ts`](./server/src/tests/persistent-scheduling.test.ts)（5 组端到端与单测覆盖订阅识别、长程护栏、休眠/强度看门狗、72h 租约续期、0.177.3 协议遥测、自动异步与快车道槽位保留；全套测试增至 **34 / 34**）。
+
+---
+
 ## [v0.9.1] - 2026-12-09
 
 ### Fixed（修复）
@@ -122,6 +141,7 @@
 
 ---
 
+[v0.10.0]: https://github.com/ZhangXY-sdu/CrossCanto/releases/tag/v0.10.0
 [v0.9.1]: https://github.com/ZhangXY-sdu/CrossCanto/releases/tag/v0.9.1
 [v0.9.0]: https://github.com/ZhangXY-sdu/CrossCanto/releases/tag/v0.9.0
 [v0.8.0]: https://github.com/ZhangXY-sdu/CrossCanto/releases/tag/v0.8.0

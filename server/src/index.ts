@@ -43,6 +43,7 @@ import {
 } from "./ledger/workspace.js";
 import { analyzeSchedule, buildSelfHealPrompt } from "./scheduler/engine.js";
 import {
+  isPersistentEffort,
   resolveSubscriptionProfile,
   type ChatGptPlanTier,
   type GooglePlanTier,
@@ -131,7 +132,11 @@ function summarizeText(obj: unknown): string {
   return JSON.stringify(obj, null, 2);
 }
 
-function buildLanguageDeveloperInstructions(language: TeamLanguage, extra?: string | null): string | undefined {
+function buildLanguageDeveloperInstructions(
+  language: TeamLanguage,
+  extra?: string | null,
+  persistentMode = false
+): string | undefined {
   const parts: string[] = [];
   if (language === "zh-CN") {
     parts.push(
@@ -139,6 +144,11 @@ function buildLanguageDeveloperInstructions(language: TeamLanguage, extra?: stri
     );
   } else if (language === "en") {
     parts.push("Communicate all plans, reasoning summaries, reviews, debate arguments, and collaboration notes in clear English.");
+  }
+  if (persistentMode) {
+    parts.push(
+      "【Persistent 持久长程协作协议】当前处于长程自主推理模式（可持续工作数小时至数十小时）：1) 先制定并持续更新结构化计划步骤（turn/plan），便于工作台实时观测进度；2) 每完成一个阶段即把中间产出、代码改动与关键结论落盘保存，防止长程上下文压缩丢失细节；3) 结束前务必自行运行验证命令/测试确认全部验收标准通过；4) 除非遇到不可逆破坏或关键口径分歧，否则自主闭环推进，减少无谓中断。"
+    );
   }
   if (extra && extra.trim()) parts.push(extra.trim());
   return parts.length > 0 ? parts.join("\n\n") : undefined;
@@ -153,6 +163,10 @@ export function createDuoTeamServer(options: {
   const threadProjectMap = new Map<string, string>();
   const lastRunPersistAt = new Map<string, number>();
   const lastRunStatus = new Map<string, string>();
+  const lastLeaseRenewAt = new Map<string, number>();
+  const lastPersistentMilestoneAt = new Map<string, number>();
+  const lastPersistentArtifactCount = new Map<string, number>();
+  const lastPersistentCompactionCount = new Map<string, number>();
   const projectEventSeq = new Map<string, number>();
   const serverInstanceId = `srv-${randomUUID().slice(0, 8)}`;
   const inFlightTaskIds = new Set<string>();
@@ -208,8 +222,22 @@ export function createDuoTeamServer(options: {
       });
     }
 
-    // Throttle SQLite run persistence to 1200ms per thread, flushing immediately on status transitions
     const now = Date.now();
+    // Auto-renew SQLite task lease while thread is alive (prevents 24h-72h persistent runs from losing claim)
+    if (snap.taskId && snap.claimToken && (snap.status === "running" || snap.status === "waiting_approval")) {
+      const prevRenew = lastLeaseRenewAt.get(snap.threadId) ?? 0;
+      if (now - prevRenew >= 60_000) {
+        lastLeaseRenewAt.set(snap.threadId, now);
+        const renewMs = isPersistentEffort(snap.effort) ? 6 * 60 * 60 * 1000 : 30 * 60 * 1000;
+        try {
+          ledger.renewTaskLease(pid, snap.taskId, snap.claimToken, renewMs);
+        } catch {
+          // ignore if ledger was closed or project deleted
+        }
+      }
+    }
+
+    // Throttle SQLite run persistence to 1200ms per thread, flushing immediately on status transitions
     const prevStatus = lastRunStatus.get(snap.threadId);
     const prevAt = lastRunPersistAt.get(snap.threadId) ?? 0;
     const statusChanged = prevStatus !== snap.status;
@@ -230,16 +258,37 @@ export function createDuoTeamServer(options: {
       updatedAt: snap.updatedAt,
     });
 
-    // Event-driven GPT -> Swarm auto-enqueue on terminal or approval transitions
-    if (statusChanged && (snap.status === "completed" || snap.status === "failed" || snap.status === "waiting_approval")) {
+    // Event-driven GPT -> Swarm auto-enqueue on terminal, approval, or persistent milestone transitions
+    const isTerminalOrApproval =
+      statusChanged && (snap.status === "completed" || snap.status === "failed" || snap.status === "waiting_approval");
+    let isPersistentMilestone = false;
+    if (!isTerminalOrApproval && snap.status === "running" && isPersistentEffort(snap.effort)) {
+      const prevArtCount = lastPersistentArtifactCount.get(snap.threadId) ?? 0;
+      const prevCompCount = lastPersistentCompactionCount.get(snap.threadId) ?? 0;
+      const curArtCount = snap.producedArtifacts.length;
+      const curCompCount = snap.compactionCount ?? 0;
+      const prevMs = lastPersistentMilestoneAt.get(snap.threadId) ?? 0;
+      if ((curArtCount > prevArtCount || curCompCount > prevCompCount) && now - prevMs >= 10 * 60 * 1000) {
+        isPersistentMilestone = true;
+        lastPersistentMilestoneAt.set(snap.threadId, now);
+        lastPersistentArtifactCount.set(snap.threadId, curArtCount);
+        lastPersistentCompactionCount.set(snap.threadId, curCompCount);
+      } else {
+        if (curArtCount > prevArtCount) lastPersistentArtifactCount.set(snap.threadId, curArtCount);
+        if (curCompCount > prevCompCount) lastPersistentCompactionCount.set(snap.threadId, curCompCount);
+      }
+    }
+
+    if (isTerminalOrApproval || isPersistentMilestone) {
       projectEventSeq.set(pid, (projectEventSeq.get(pid) ?? 0) + 1);
       try {
         const swarm = ledger.getSwarmState(pid);
         const proj = ledger.getProject(pid);
         if (proj) {
           const target = `@${swarm.coordinatorName || "coordinator"}`;
-          const summary =
-            snap.status === "waiting_approval"
+          const summary = isPersistentMilestone
+            ? `[长程进度 ∞] GPT「${snap.role}」持续运行中 · 产出 ${snap.producedArtifacts.length} 个文件 · 上下文压缩 ${snap.compactionCount ?? 0} 次 · 最新步骤：${(snap.activities[snap.activities.length - 1]?.title ?? "推进中").slice(0, 140)}`
+            : snap.status === "waiting_approval"
               ? `[待审批] GPT「${snap.role}」请求人工审批：${snap.pendingApprovals[0]?.summary ?? "命令/文件修改"}`
               : snap.status === "failed"
                 ? `[执行失败] GPT「${snap.role}」：${(snap.lastError || snap.latestOutput || "未知错误").slice(0, 240)}`
@@ -268,6 +317,26 @@ export function createDuoTeamServer(options: {
     if (!pid || !taskId || !claimToken) return;
     recoverThreadTask(pid, taskId, claimToken, { reason: `审批超时（${approvalId}，${summary}）`, approvalTimedOut: true });
   });
+
+  // Periodic background lease heartbeat keeper for long-running / sleeping persistent threads
+  setInterval(() => {
+    try {
+      const now = Date.now();
+      for (const t of bridge.listThreads()) {
+        if (t.status !== "running" && t.status !== "waiting_approval") continue;
+        if (!t.taskId || !t.claimToken) continue;
+        const pid = t.projectId ?? threadProjectMap.get(t.threadId);
+        if (!pid) continue;
+        const prevRenew = lastLeaseRenewAt.get(t.threadId) ?? 0;
+        if (now - prevRenew < 55_000) continue;
+        lastLeaseRenewAt.set(t.threadId, now);
+        const renewMs = isPersistentEffort(t.effort) ? 6 * 60 * 60 * 1000 : 30 * 60 * 1000;
+        ledger.renewTaskLease(pid, t.taskId, t.claimToken, renewMs);
+      }
+    } catch {
+      // ignore if ledger was closed
+    }
+  }, 60_000).unref();
 
   function activeThreads() {
     return bridge.listThreads().filter((thread) => thread.status === "running" || thread.status === "waiting_approval");
@@ -312,7 +381,7 @@ export function createDuoTeamServer(options: {
 
   const server = new McpServer({
     name: "duo-team",
-    version: "0.9.1",
+    version: "0.10.0",
   });
 
   // 1. Native MCP App HTML resource
@@ -603,12 +672,22 @@ export function createDuoTeamServer(options: {
         requestedApprovalPolicy: args.approvalPolicy as ApprovalPolicyMode | undefined,
       });
 
-      const currentlyRunning = bridge.listThreads().filter((t) => t.status === "running" || t.status === "waiting_approval").length;
+      const currentlyRunningThreads = bridge.listThreads().filter((t) => t.status === "running" || t.status === "waiting_approval");
+      const currentlyRunning = currentlyRunningThreads.length;
       if (currentlyRunning + inFlightSpawns + 1 > resolvedCfg.maxParallelCodex) {
         throw new Error(
           `超出最大并行 Subagent 上限（当前全局运行 ${currentlyRunning + inFlightSpawns}/${resolvedCfg.maxParallelCodex} 个）。请等待已有线程完成或在工作台调大最大并行数。`
         );
       }
+
+      const isPersistent = isPersistentEffort(resolvedCfg.effort);
+      const persistentAutoAsync = isPersistent && args.async === undefined;
+      const effectiveAsync = args.async ?? (isPersistent ? true : false);
+      const activePersistentCount = currentlyRunningThreads.filter((t) => isPersistentEffort(t.effort)).length;
+      const persistentAdvisory =
+        isPersistent && activePersistentCount >= Math.max(1, resolvedCfg.maxParallelCodex - 1) && resolvedCfg.maxParallelCodex >= 2
+          ? `提示：已有 ${activePersistentCount} 路 persistent 长程线程运行中，新增持久线程可能会压缩快速评审/短任务通道，请注意订阅额度消耗。`
+          : undefined;
 
       inFlightSpawns += 1;
       let snap: ThreadSnapshot;
@@ -624,8 +703,8 @@ export function createDuoTeamServer(options: {
           sandbox: (args.sandbox ?? "workspace-write") as SandboxModeType,
           approvalPolicy: resolvedCfg.approvalPolicy,
           approvalsReviewer: args.approvalsReviewer,
-          developerInstructions: buildLanguageDeveloperInstructions(resolvedCfg.language),
-          async: args.async ?? false,
+          developerInstructions: buildLanguageDeveloperInstructions(resolvedCfg.language, undefined, isPersistent),
+          async: effectiveAsync,
           waitMs: args.waitMs ?? 180_000,
         });
       } finally {
@@ -660,6 +739,14 @@ export function createDuoTeamServer(options: {
       const responsePayload = {
         ...snap,
         appliedModelConfig: resolvedCfg,
+        ...(isPersistent
+          ? {
+              isPersistent: true,
+              persistentAutoAsync,
+              recommendedPollSec: 120,
+              ...(persistentAdvisory ? { advisory: persistentAdvisory } : {}),
+            }
+          : {}),
       };
       return {
         content: [{ type: "text", text: summarizeText(responsePayload) }],
@@ -742,6 +829,7 @@ export function createDuoTeamServer(options: {
             });
             const effectiveModel = item.respectLock === false && item.model ? item.model : resolvedCfg.model;
             const effectiveEffort = item.respectLock === false && item.effort ? item.effort : resolvedCfg.effort;
+            const itemPersistent = isPersistentEffort(effectiveEffort);
 
             const snap = await bridge.spawnTask({
               prompt: item.prompt,
@@ -753,7 +841,7 @@ export function createDuoTeamServer(options: {
               effort: effectiveEffort,
               sandbox: (item.sandbox ?? "workspace-write") as SandboxModeType,
               approvalPolicy: resolvedCfg.approvalPolicy,
-              developerInstructions: buildLanguageDeveloperInstructions(resolvedCfg.language),
+              developerInstructions: buildLanguageDeveloperInstructions(resolvedCfg.language, undefined, itemPersistent),
               async: true,
             });
 
@@ -874,9 +962,39 @@ export function createDuoTeamServer(options: {
     },
     async ({ threadIds, timeoutMs }) => {
       const snapshots = await bridge.waitForThreads(threadIds, timeoutMs ?? 60_000);
+      const now = Date.now();
+      const hasPersistentRunning = snapshots.some(
+        (t) => isPersistentEffort(t.effort) && (t.status === "running" || t.status === "waiting_approval")
+      );
+      const progressSummary = snapshots.map((t) => {
+        const startMs = t.startedAt ? Date.parse(t.startedAt) : NaN;
+        const elapsedMs = Number.isFinite(startMs) ? Math.max(0, now - startMs) : null;
+        return {
+          threadId: t.threadId,
+          role: t.role,
+          status: t.status,
+          model: t.model,
+          effort: t.effort,
+          isPersistent: isPersistentEffort(t.effort),
+          elapsedMs,
+          sleepingUntil: t.sleepingUntil ?? null,
+          compactionCount: t.compactionCount ?? 0,
+          tokenUsage: t.tokenUsage ?? null,
+          planCompleted: t.plan.filter((p) => p.status === "completed").length,
+          planTotal: t.plan.length,
+          artifactCount: t.producedArtifacts.length,
+          latestActivity: t.activities[t.activities.length - 1]?.title ?? null,
+        };
+      });
+      const payload = {
+        threads: snapshots,
+        hasPersistentRunning,
+        recommendedPollSec: hasPersistentRunning ? 120 : 15,
+        progressSummary,
+      };
       return {
-        content: [{ type: "text", text: summarizeText({ threads: snapshots }) }],
-        structuredContent: { threads: snapshots },
+        content: [{ type: "text", text: summarizeText(payload) }],
+        structuredContent: payload as unknown as Record<string, unknown>,
       };
     }
   );
@@ -912,6 +1030,10 @@ export function createDuoTeamServer(options: {
       if (!resolvedPid) {
         resolvedPid = threadProjectMap.get(args.threadId) ?? ledger.findProjectByThreadId(args.threadId)?.id ?? null;
       }
+      const existingThread = bridge.getThread(args.threadId);
+      const effectiveEffort = args.effort ?? existingThread?.effort ?? undefined;
+      const isPersistentMsg = isPersistentEffort(effectiveEffort);
+      const effectiveAsync = args.async ?? (isPersistentMsg ? true : false);
       const snap = await bridge.sendMessage(args.threadId, {
         text: args.text,
         projectId: resolvedPid,
@@ -919,7 +1041,7 @@ export function createDuoTeamServer(options: {
         model: args.model,
         effort: args.effort,
         steerIfRunning: args.steerIfRunning ?? true,
-        async: args.async ?? false,
+        async: effectiveAsync,
         waitMs: args.waitMs ?? 180_000,
       });
       if (resolvedPid) {
@@ -1575,13 +1697,15 @@ export function createDuoTeamServer(options: {
         throw new Error(`存在依赖死锁环（${schedule.cycles.map((c) => c.join("→")).join("; ")}），请先修复任务依赖再调度。`);
       }
 
-      const runningNow = activeThreads().length;
+      const runningNowThreads = activeThreads();
+      const runningNow = runningNowThreads.length;
       const slotsAvailable = Math.max(0, proj.maxParallelCodex - runningNow - inFlightSpawns);
       const maxBatch = Math.min(slotsAvailable, limit ?? slotsAvailable);
 
-      const readyCodexTasks = payload.tasks.filter(
-        (t) => schedule.readyTasks.includes(t.id) && t.owner === "codex"
-      );
+      const recMap = new Map(schedule.recommendations.map((r) => [r.taskId, r]));
+      const readyCodexTasks = payload.tasks
+        .filter((t) => schedule.readyTasks.includes(t.id) && t.owner === "codex")
+        .sort((a, b) => (recMap.get(b.id)?.priorityScore ?? 0) - (recMap.get(a.id)?.priorityScore ?? 0));
 
       if (readyCodexTasks.length === 0) {
         const readyGemini = payload.tasks.filter((t) => schedule.readyTasks.includes(t.id) && t.owner === "gemini").map((t) => t.id);
@@ -1598,25 +1722,72 @@ export function createDuoTeamServer(options: {
         throw new Error(`已达到最大并行 Subagent 上限（当前运行 ${runningNow + inFlightSpawns}/${proj.maxParallelCodex}）。请等待完成或在工作台调大并行上限。`);
       }
 
-      const recMap = new Map(schedule.recommendations.map((r) => [r.taskId, r]));
+      // Apply persistent marathon slot budget & fast-lane reservation BEFORE atomic claim
+      const activePersistentNow = runningNowThreads.filter((t) => isPersistentEffort(t.effort)).length;
+      const configuredPersistentCap = schedule.persistentSummary.persistentSlotCap;
+      // If user explicitly locked persistent on a plan with slotCap=0, allow 1 slot rather than deadlocking all tasks
+      const effectivePersistentCap = configuredPersistentCap > 0 ? configuredPersistentCap : 1;
+      let persistentSlotsLeft = Math.max(0, effectivePersistentCap - activePersistentNow);
+      const taskConfigPlan = new Map<string, ReturnType<TeamLedger["resolveCodexConfig"]>>();
+      const eligibleTaskIds: string[] = [];
+      const deferredPersistent: Array<{ taskId: string; title: string; reason: string }> = [];
+
+      for (const t of readyCodexTasks) {
+        const rec = recMap.get(t.id);
+        const resolvedCfg = ledger.resolveCodexConfig({
+          projectId: pid,
+          role: `${t.title} ${t.description}`,
+          requestedModel: rec?.recommendedModel ?? undefined,
+          requestedEffort: rec?.recommendedEffort ?? undefined,
+        });
+        taskConfigPlan.set(t.id, resolvedCfg);
+        if (isPersistentEffort(resolvedCfg.effort)) {
+          if (persistentSlotsLeft > 0) {
+            persistentSlotsLeft -= 1;
+            eligibleTaskIds.push(t.id);
+          } else {
+            deferredPersistent.push({
+              taskId: t.id,
+              title: t.title,
+              reason: `已达长程 persistent 并发上限 (${activePersistentNow}/${effectivePersistentCap})，暂缓派发以保留快车道与额度余量`,
+            });
+          }
+        } else {
+          eligibleTaskIds.push(t.id);
+        }
+      }
+
+      if (eligibleTaskIds.length === 0) {
+        const msg = `当前 ${deferredPersistent.length} 个就绪任务均为 persistent 长程任务，已达并发槽位上限 (${activePersistentNow}/${effectivePersistentCap})，暂缓派发以保护快车道与订阅配额。`;
+        return {
+          content: [{ type: "text", text: msg }],
+          structuredContent: { dispatched: [], failed: [], deferredPersistent, skippedReason: msg },
+        };
+      }
+
       const pinnedMemories = ledger.searchMemoryItems(pid, { pinnedOnly: true, limit: 12 });
       const pinnedFiles = ledger.listPinnedFiles(pid);
       const projectMap = buildSmartProjectMap(proj.rootPath, 1800);
       const memorySnippet = payload.memory.content.slice(0, 1400);
 
-      // Atomic SQLite BEGIN IMMEDIATE task claim BEFORE spawning Codex (eliminates duplicate concurrent dispatch!)
+      const batchHasPersistent = eligibleTaskIds
+        .slice(0, maxBatch)
+        .some((id) => isPersistentEffort(taskConfigPlan.get(id)?.effort));
+
+      // Atomic SQLite BEGIN IMMEDIATE task claim BEFORE spawning Codex (honors priority order + 6h rolling lease for persistent)
       const claimedBatch = ledger.claimReadyTasks(pid, {
         owner: "codex",
         limit: maxBatch,
         claimedBy: serverInstanceId,
-        taskIds: readyCodexTasks.map((t) => t.id),
+        leaseMs: batchHasPersistent ? 6 * 60 * 60 * 1000 : 30 * 60 * 1000,
+        taskIds: eligibleTaskIds,
       });
 
       if (claimedBatch.length === 0) {
         const msg = "所有就绪 Codex 任务已被并发调度器原子认领，本次未重复派发。";
         return {
           content: [{ type: "text", text: msg }],
-          structuredContent: { dispatched: [], failed: [], skippedReason: msg, alreadyClaimed: true },
+          structuredContent: { dispatched: [], failed: [], deferredPersistent, skippedReason: msg, alreadyClaimed: true },
         };
       }
 
@@ -1639,12 +1810,15 @@ export function createDuoTeamServer(options: {
             }
 
             const rec = recMap.get(task.id);
-            const resolvedCfg = ledger.resolveCodexConfig({
-              projectId: pid,
-              role: `${task.title} ${task.description}`,
-              requestedModel: rec?.recommendedModel ?? undefined,
-              requestedEffort: rec?.recommendedEffort ?? undefined,
-            });
+            const resolvedCfg =
+              taskConfigPlan.get(task.id) ??
+              ledger.resolveCodexConfig({
+                projectId: pid,
+                role: `${task.title} ${task.description}`,
+                requestedModel: rec?.recommendedModel ?? undefined,
+                requestedEffort: rec?.recommendedEffort ?? undefined,
+              });
+            const taskPersistent = isPersistentEffort(resolvedCfg.effort);
 
             const upstreamRefs = task.dependsOn
               .map((depId) => payload.tasks.find((x) => x.id === depId))
@@ -1655,7 +1829,7 @@ export function createDuoTeamServer(options: {
             const pinnedFileLines = pinnedFiles.map((f) => `- ${f.relPath}${f.note ? `（${f.note}）` : ""}`);
 
             const prompt = [
-              `【Duo-Team 智能波次调度 · 任务 ${task.id}】`,
+              `【CrossCanto 智能波次调度 · 任务 ${task.id}${taskPersistent ? " · ∞ Persistent 长程模式" : ""}】`,
               `任务标题：${task.title}`,
               task.description ? `详细要求：${task.description}` : "",
               task.acceptanceCriteria ? `验收标准：${task.acceptanceCriteria}` : "",
@@ -1682,7 +1856,7 @@ export function createDuoTeamServer(options: {
               effort: resolvedCfg.effort,
               sandbox: "workspace-write",
               approvalPolicy: resolvedCfg.approvalPolicy,
-              developerInstructions: buildLanguageDeveloperInstructions(resolvedCfg.language),
+              developerInstructions: buildLanguageDeveloperInstructions(resolvedCfg.language, undefined, taskPersistent),
               async: true,
             });
 
@@ -1746,10 +1920,10 @@ export function createDuoTeamServer(options: {
         content: [
           {
             type: "text",
-            text: `已原子并发派发 ${dispatched.length} 个就绪 Codex 任务${failed.length ? `（${failed.length} 个派发失败）` : ""}：\n${summarizeText({ dispatched, failed })}`,
+            text: `已原子并发派发 ${dispatched.length} 个就绪 Codex 任务${failed.length ? `（${failed.length} 个派发失败）` : ""}${deferredPersistent.length ? `（${deferredPersistent.length} 个长程 persistent 任务已排队保留快车道）` : ""}：\n${summarizeText({ dispatched, failed, deferredPersistent })}`,
           },
         ],
-        structuredContent: { dispatched, failed, dashboard: refreshed } as unknown as Record<string, unknown>,
+        structuredContent: { dispatched, failed, deferredPersistent, dashboard: refreshed } as unknown as Record<string, unknown>,
       };
     }
   );
@@ -2328,7 +2502,11 @@ export function createDuoTeamServer(options: {
               effort: resolvedCfg.effort,
               sandbox: (args.sandbox ?? "workspace-write") as SandboxModeType,
               approvalPolicy: resolvedCfg.approvalPolicy,
-              developerInstructions: buildLanguageDeveloperInstructions(resolvedCfg.language),
+              developerInstructions: buildLanguageDeveloperInstructions(
+                resolvedCfg.language,
+                undefined,
+                isPersistentEffort(resolvedCfg.effort)
+              ),
               async: args.async ?? true,
             });
           } finally {

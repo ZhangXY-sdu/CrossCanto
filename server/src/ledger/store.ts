@@ -2106,10 +2106,10 @@ export class TeamLedger {
     const limit = Math.max(0, Math.floor(opts.limit));
     if (limit === 0) return [];
 
-    const leaseMs = Math.max(5_000, Math.min(24 * 60 * 60 * 1000, opts.leaseMs ?? 30 * 60 * 1000));
+    const leaseMs = Math.max(5_000, Math.min(72 * 60 * 60 * 1000, opts.leaseMs ?? 30 * 60 * 1000));
     const ts = nowIso();
     const expiresAt = new Date(Date.now() + leaseMs).toISOString();
-    const filterSet = opts.taskIds && opts.taskIds.length > 0 ? new Set(opts.taskIds) : null;
+    const filterOrder = opts.taskIds && opts.taskIds.length > 0 ? new Map(opts.taskIds.map((id, idx) => [id, idx])) : null;
 
     const claimedMeta: Array<{ id: string; claimToken: string; previousStatus: "todo" | "rework" }> = [];
 
@@ -2125,6 +2125,11 @@ export class TeamLedger {
 
       const rows = db.prepare("SELECT * FROM tasks ORDER BY created_at ASC").all() as Record<string, unknown>[];
       const doneIds = new Set(rows.filter((r) => r.status === "done").map((r) => String(r.id)));
+      const orderedRows = filterOrder
+        ? rows
+            .filter((r) => filterOrder.has(String(r.id)))
+            .sort((a, b) => (filterOrder.get(String(a.id)) ?? 9999) - (filterOrder.get(String(b.id)) ?? 9999))
+        : rows;
 
       const updateStmt = db.prepare(
         `UPDATE tasks
@@ -2133,13 +2138,12 @@ export class TeamLedger {
            AND (status = 'todo' OR rework_count < max_reworks)`
       );
 
-      for (const r of rows) {
+      for (const r of orderedRows) {
         if (claimedMeta.length >= limit) break;
         const id = String(r.id);
         const status = String(r.status);
         if (status !== "todo" && status !== "rework") continue;
         if (String(r.owner) !== opts.owner) continue;
-        if (filterSet && !filterSet.has(id)) continue;
 
         const dependsOn = safeJsonParse<string[]>(r.depends_on, []);
         if (!dependsOn.every((dep) => doneIds.has(dep))) continue;
@@ -2161,6 +2165,34 @@ export class TeamLedger {
         return task ? { task, claimToken: m.claimToken, previousStatus: m.previousStatus } : null;
       })
       .filter((x): x is { task: TaskRecord; claimToken: string; previousStatus: "todo" | "rework" } => Boolean(x));
+  }
+
+  /**
+   * Heartbeat-renew an active task claim lease (supports 24h-72h persistent marathon runs without expiry).
+   */
+  public renewTaskLease(
+    projectId: string,
+    taskId: string,
+    claimToken: string,
+    leaseMs = 6 * 60 * 60 * 1000
+  ): boolean {
+    const project = this.getProject(projectId);
+    if (!project) return false;
+    const db = this.getProjectDb(project);
+    const boundedMs = Math.max(5_000, Math.min(72 * 60 * 60 * 1000, leaseMs));
+    const ts = nowIso();
+    const nextExpiresAt = new Date(Date.now() + boundedMs).toISOString();
+    const changed = withTransaction(db, () => {
+      const info = db
+        .prepare(
+          `UPDATE tasks
+           SET lease_expires_at = ?, updated_at = ?
+           WHERE id = ? AND status = 'running' AND claim_token = ?`
+        )
+        .run(nextExpiresAt, ts, taskId, claimToken);
+      return Number(info.changes ?? 0) === 1;
+    });
+    return changed;
   }
 
   /**
@@ -2448,7 +2480,7 @@ export class TeamLedger {
     const db = this.getProjectDb(project);
     const normalized = [...new Set(paths.map((p) => normalizeLockPath(p, project.rootPath)).filter(Boolean))];
     const ts = nowIso();
-    const boundedLeaseMs = Math.max(200, Math.min(24 * 60 * 60 * 1000, leaseMs));
+    const boundedLeaseMs = Math.max(200, Math.min(72 * 60 * 60 * 1000, leaseMs));
     const expiresAt = new Date(Date.now() + boundedLeaseMs).toISOString();
     const conflicts: FileLockRecord[] = [];
     const claimed: FileLockRecord[] = [];
@@ -2508,7 +2540,7 @@ export class TeamLedger {
     if (!project) throw new Error(`项目不存在: ${projectId}`);
     const db = this.getProjectDb(project);
     const ts = nowIso();
-    const boundedLeaseMs = Math.max(200, Math.min(24 * 60 * 60 * 1000, leaseMs));
+    const boundedLeaseMs = Math.max(200, Math.min(72 * 60 * 60 * 1000, leaseMs));
     const expiresAt = new Date(Date.now() + boundedLeaseMs).toISOString();
 
     withTransaction(db, () => {

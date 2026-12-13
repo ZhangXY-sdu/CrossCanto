@@ -15,9 +15,9 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-0.9.1-3b4cca?style=flat-square" alt="Version" />
+  <img src="https://img.shields.io/badge/Version-0.10.0-3b4cca?style=flat-square" alt="Version" />
   <img src="https://img.shields.io/badge/Extra%20API%20Cost-%240-047857?style=flat-square" alt="Zero Extra API Cost" />
-  <img src="https://img.shields.io/badge/Tests-29%20Passing%20(8--Class%20Chaos)-047857?style=flat-square" alt="29 Tests Passing" />
+  <img src="https://img.shields.io/badge/Tests-34%20Passing%20(8--Class%20Chaos)-047857?style=flat-square" alt="34 Tests Passing" />
   <img src="https://img.shields.io/badge/Multi--Agent-Gemini%20Swarm%20%C3%97%20GPT%20Codex-3b4cca?style=flat-square" alt="Hybrid Swarm" />
   <img src="https://img.shields.io/badge/MCP%20Tools-36%20Ready-0284c7?style=flat-square" alt="36 MCP Tools" />
   <img src="https://img.shields.io/badge/Node-%3E%3D22.5%20(node%3Asqlite)-339933?style=flat-square" alt="Node 22.5+" />
@@ -78,6 +78,7 @@ Refresh plugins in **Antigravity → Plugins Manager** (or restart Antigravity o
 
 ## 2. Highlights & Core Capabilities (v0.7.0 — Reliability, Benchmarks & Dogfooding)
 
+- **∞ GPT-6.3-Astra + `persistent` Long-Horizon Marathon Scheduler (v0.10.0)**: Native support for Codex CLI `0.177.3+`, `gpt-6.3-astra`, and multi-hour/24h+ `persistent` reasoning — featuring **DAG fan-out priority ordering + fast-lane slot reservation** (preventing marathon runs from starving reviews/short tasks), **6–72h rolling heartbeat task lease renewal**, **12h overnight approval timeout**, **effort- and `clock.sleep`-aware stall watchdog**, **auto-async non-blocking spawn**, and live `sleep` / `contextCompaction` / `tokenUsage` / `patchUpdated` telemetry.
 - **🔥 Crash Recovery Kernel & 8-Class Chaos Fault-Injection Suite (v0.7.0 Reliability Release)**: Shifts from feature-driven to reliability-driven engineering — `claim_token`-guarded atomic thread binding & failure recovery, `serverInstanceId` MCP cold-start orphan reconciliation (protecting live in-flight spawns), instant `429`/0%-quota circuit breaker bypassing the 60s status cache, and approval-timeout watchdogs. Battle-tested across **8 fault classes** (real `SIGKILL` crashes, stale-event replay races, live `StdioClientTransport` cold restarts, RPC timeouts, 0% quota & 429 bursts, dual `worker_threads` SQLite write contention, dirty-main/Git merge conflict auto-abort, approval timeout & crash-while-waiting) — **27/27 tests green with zero flake**.
 - **🧪 Public Reproducible 4-Domain Benchmark & Real Dogfooding Case Study**:
   - 📊 **[Live Benchmark Scorecard (`benchmarks/RESULTS.md`)](./benchmarks/RESULTS.md)** (deterministic zero-LLM-judge scorer, [reproduction guide](./benchmarks/README.md)): Across 12 live isolated runs spanning Research, Concurrency Engineering, Data→PPTX, and a 5-file Cross-Discipline Adversarial Audit (18 verified defects), Single-Gemini caught **13/18 (72.2%)**, Single-GPT caught **15/18 (83.3%)**, and **Duo-Team caught 18/18 (100%, +16.7 to +27.8 pp lift)** while pruning 5 speculative overclaims — while honestly reporting that compact tasks saturate at 100/100 for single models.

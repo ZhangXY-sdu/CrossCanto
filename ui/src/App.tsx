@@ -30,8 +30,11 @@ import {
   UiIconFlask,
   UiIconGitBranch,
   UiIconImage,
+  UiIconInfinity,
+  UiIconLayers,
   UiIconLayoutList,
   UiIconLock,
+  UiIconMoon,
   UiIconPackage,
   UiIconPalette,
   UiIconPin,
@@ -386,6 +389,18 @@ interface ThreadSnapshot {
   inspectedImages?: string[];
   producedArtifacts?: ProducedArtifactInfo[];
   pendingApprovals: PendingApproval[];
+  startedAt?: string | null;
+  lastHeartbeatAt?: string | null;
+  sleepingUntil?: string | null;
+  compactionCount?: number;
+  tokenUsage?: {
+    totalTokens: number;
+    inputTokens: number;
+    cachedInputTokens: number;
+    outputTokens: number;
+    reasoningOutputTokens: number;
+    modelContextWindow: number | null;
+  } | null;
   updatedAt: string;
 }
 
@@ -408,7 +423,17 @@ interface ScheduleAnalysis {
     reason: string;
     enforcedByLock: boolean;
     onCriticalPath: boolean;
+    priorityScore?: number;
+    downstreamCount?: number;
+    horizon?: "marathon" | "standard";
+    isPersistent?: boolean;
   }>;
+  persistentSummary?: {
+    activePersistentCount: number;
+    persistentSlotCap: number;
+    fastLaneSlotsReserved: number;
+    activePersistentThreadIds: string[];
+  };
   healthScore: number;
 }
 
@@ -697,7 +722,27 @@ const ROLE_META: Array<{ key: RolePresetKey; label: string; hint: string }> = [
   { key: "reviewer", label: "独立评审 / 辩手", hint: "交叉复核、缺陷定位、正反质证" },
 ];
 
-const FALLBACK_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"];
+const FALLBACK_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
+
+function formatElapsedBrief(startedAt?: string | null): string {
+  if (!startedAt) return "";
+  const ms = Date.now() - Date.parse(startedAt);
+  if (!Number.isFinite(ms) || ms < 0) return "";
+  const secs = Math.floor(ms / 1000);
+  if (secs < 60) return `${secs}s`;
+  const mins = Math.floor(secs / 60);
+  if (mins < 60) return `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return remMins > 0 ? `${hrs}h ${remMins}m` : `${hrs}h`;
+}
+
+function formatTokenCount(tokens?: number | null): string {
+  if (typeof tokens !== "number" || !Number.isFinite(tokens) || tokens <= 0) return "";
+  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(2)}M`;
+  if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(1)}k`;
+  return String(Math.round(tokens));
+}
 
 function normalizeModels(raw: Array<Record<string, unknown>>): CodexModelInfo[] {
   const result: CodexModelInfo[] = [];
@@ -1006,7 +1051,7 @@ export function AppView() {
   }, [tab, state?.tasks.length, state?.messages.length, state?.codex.activeThreads.length, state?.memoryItems?.length, state?.swarm?.recentRelays.length]);
 
   useEffect(() => {
-    const app = new App({ name: "CrossCanto Workbench", version: "0.9.1" }, {});
+    const app = new App({ name: "CrossCanto Workbench", version: "0.10.0" }, {});
     appRef.current = app;
 
     app.ontoolresult = (result) => {
@@ -2898,13 +2943,35 @@ export function AppView() {
 
         {/* Watchdog / Scheduler Live Alerts */}
         {(schedule?.alerts ?? []).map((alert, idx) => (
-          <div key={`${alert.code}-${idx}`} className={`alert-card ${alert.level === "error" ? "error" : "warning"}`}>
+          <div
+            key={`${alert.code}-${idx}`}
+            className={`alert-card ${alert.level === "error" ? "error" : alert.level === "info" ? "info" : "warning"}`}
+          >
             <div>
               <strong>{alert.title}</strong>
               <span style={{ marginLeft: 8, opacity: 0.9 }}>{alert.detail}</span>
             </div>
             {(alert.code === "waiting_approval" || alert.code === "stalled_thread") && (
-              <button className="btn sm" onClick={() => setTab("workers")}>去处理</button>
+              <button
+                className="btn sm"
+                onClick={() => {
+                  if (alert.targetId) setSelectedRadarThreadId(alert.targetId);
+                  setTab("workers");
+                }}
+              >
+                去处理
+              </button>
+            )}
+            {alert.code === "long_running_active" && (
+              <button
+                className="btn sm"
+                onClick={() => {
+                  if (alert.targetId) setSelectedRadarThreadId(alert.targetId);
+                  setTab("workers");
+                }}
+              >
+                查看进度
+              </button>
             )}
           </div>
         ))}
@@ -3031,7 +3098,14 @@ export function AppView() {
                     >
                       <div className="row-between">
                         <strong style={{ fontSize: 13 }}>{m.displayName}</strong>
-                        {isSelected && <span className="pill gemini selected-pop">使用中</span>}
+                        <div className="row" style={{ gap: 4 }}>
+                          {m.efforts.includes("persistent") && (
+                            <span className="pill xs persistent" title="支持持久长程模式（可连续自主工作数十小时）">
+                              <UiIconInfinity size={10} /> 持久
+                            </span>
+                          )}
+                          {isSelected && <span className="pill gemini selected-pop">使用中</span>}
+                        </div>
                       </div>
                       <div className="muted" style={{ fontFamily: "var(--mono)", fontSize: 11 }}>{m.id}</div>
                       <div className="muted" style={{ fontSize: 11.5 }}>{m.efforts.join(" · ")}</div>
@@ -3043,7 +3117,7 @@ export function AppView() {
               <div className="row-between" style={{ paddingTop: 10, borderTop: "1px solid var(--border)" }}>
                 <div>
                   <div style={{ fontWeight: 600, fontSize: 12.5 }}>推理强度（Reasoning Effort）</div>
-                  <div className="muted">动态适配当前所选模型支持的全部档位</div>
+                  <div className="muted">动态适配当前所选模型支持的全部档位（含 ∞ persistent 长程模式）</div>
                 </div>
                 <div className="segmented">
                   <button
@@ -3053,18 +3127,39 @@ export function AppView() {
                   >
                     默认
                   </button>
-                  {activeEfforts.map((eff) => (
-                    <button
-                      key={eff}
-                      type="button"
-                      className={`seg-btn ${effectiveCfg.defaultCodexEffort === eff ? "active" : ""}`}
-                      onClick={() => updateModelConfig({ defaultCodexEffort: eff }, `推理强度：${eff}`)}
-                    >
-                      {eff}
-                    </button>
-                  ))}
+                  {activeEfforts.map((eff) => {
+                    const isPers = eff === "persistent";
+                    return (
+                      <button
+                        key={eff}
+                        type="button"
+                        className={`seg-btn ${effectiveCfg.defaultCodexEffort === eff ? "active" : ""}`}
+                        title={isPers ? "持久长程模式：支持连续工作数小时至数十小时，自动开启异步发车与心跳租约保活" : undefined}
+                        onClick={() => updateModelConfig({ defaultCodexEffort: eff }, `推理强度：${eff}`)}
+                      >
+                        {isPers ? (
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: 3 }}>
+                            <UiIconInfinity size={11.5} /> persistent
+                          </span>
+                        ) : (
+                          eff
+                        )}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
+
+              {effectiveCfg.defaultCodexEffort === "persistent" && (
+                <div className="card subtle" style={{ padding: "8px 11px", fontSize: 11.5, borderColor: "var(--violet-soft)" }}>
+                  <div className="row" style={{ gap: 6, color: "var(--violet)", fontWeight: 620, marginBottom: 2 }}>
+                    <UiIconInfinity size={12.5} /> 持久长程模式（Persistent）调度保护已就绪
+                  </div>
+                  <div className="muted" style={{ lineHeight: 1.55 }}>
+                    适用于连续工作数小时至数十小时的端到端重构、全量复现与大型科研任务。CrossCanto 已自动启用：异步防阻塞发车、6–72 小时滚动心跳租约保活、12 小时过夜审批保护、60 分钟 / 休眠感知看门狗，以及快车道并发槽位预留（同时请注意周配额消耗）。
+                  </div>
+                </div>
+              )}
 
               <div className="row-between">
                 <button className="btn sm ghost" onClick={() => setShowCustomModel((v) => !v)}>
@@ -3090,7 +3185,7 @@ export function AppView() {
                     <input
                       type="text"
                       style={{ flex: 1 }}
-                      placeholder="输入模型 slug，例如 gpt-6.2-sol"
+                      placeholder="输入模型 slug，例如 gpt-6.3-astra"
                       value={customModelId}
                       onChange={(e) => setCustomModelId(e.target.value)}
                     />
@@ -3224,7 +3319,11 @@ export function AppView() {
                     aria-label="ChatGPT 订阅档位"
                   >
                     <option value="auto">
-                      自动识别（当前：{subProfile?.chatgpt.detectedTier ? subProfile.chatgpt.label : "待读取/默认 Pro"}）
+                      自动识别（当前：
+                      {subProfile?.chatgpt.detectedTier
+                        ? `${subProfile.chatgpt.label}${subProfile.chatgpt.rawPlanType && subProfile.chatgpt.rawPlanType !== subProfile.chatgpt.detectedTier ? ` · ${subProfile.chatgpt.rawPlanType}` : ""}`
+                        : "待读取/默认 Pro"}
+                      ）
                     </option>
                     <option value="plus">ChatGPT Plus（5h 窗口 · 推荐 2 并发 / high）</option>
                     <option value="pro">ChatGPT Pro（高配额 · 推荐 4 并发 / max）</option>
@@ -3710,6 +3809,11 @@ export function AppView() {
                       <span className="pill todo">待开始</span>
                       <span className="pill awaiting_human">等你拍板</span>
                       <span className="pill gemini">⭐ 核心主线：{schedule.criticalPath.join(" → ") || "无"}</span>
+                      {schedule.persistentSummary && (schedule.persistentSummary.persistentSlotCap > 0 || schedule.persistentSummary.activePersistentCount > 0) && (
+                        <span className="pill persistent" title="为长程 persistent 线程与常规快车道自动分配并发配额">
+                          <UiIconInfinity size={11} /> 长程槽位 {schedule.persistentSummary.activePersistentCount}/{schedule.persistentSummary.persistentSlotCap} · 快车道保留 {schedule.persistentSummary.fastLaneSlotsReserved}
+                        </span>
+                      )}
                     </div>
                     <div className="dag-strip">
                       {schedule.waves.map((w, idx) => (
@@ -4347,6 +4451,12 @@ export function AppView() {
                 const isLive = t.status === "running" || t.status === "waiting_approval";
                 const isExpanded = forceExpand || isLive || Boolean(expandedThreads[t.threadId]);
                 const isPinned = pinnedSetLocal.has(t.threadId);
+                const isPersistent = t.effort?.toLowerCase() === "persistent";
+                const elapsedLabel = isLive ? formatElapsedBrief(t.startedAt) : "";
+                const sleepUntilMs = t.sleepingUntil ? Date.parse(t.sleepingUntil) : NaN;
+                const isSleeping = isLive && Number.isFinite(sleepUntilMs) && sleepUntilMs > Date.now();
+                const tokLabel = formatTokenCount(t.tokenUsage?.totalTokens);
+                const ctxLabel = formatTokenCount(t.tokenUsage?.modelContextWindow);
                 const timeStr = t.updatedAt ? new Date(t.updatedAt).toLocaleTimeString() : "";
                 return (
                   <div
@@ -4359,7 +4469,32 @@ export function AppView() {
                         <div className="row" style={{ gap: 6 }}>
                           <div className="section-title">{t.role}</div>
                           {idx === 0 && <span className="pill xs gemini">最新</span>}
+                          {isPersistent && (
+                            <span className="pill xs persistent" title="持久长程自主线程（心跳租约自动续期）">
+                              <UiIconInfinity size={10} /> 持久
+                            </span>
+                          )}
                           {t.taskId && <span className="pill xs todo">{t.taskId}</span>}
+                          {elapsedLabel && (
+                            <span className="pill xs running" title="本次运行已持续时长">
+                              <UiIconClock size={10} /> {elapsedLabel}
+                            </span>
+                          )}
+                          {isSleeping && (
+                            <span className="pill xs gemini" title="Codex 正在执行 clock.sleep 定时等待">
+                              <UiIconMoon size={10} /> 休眠至 {new Date(sleepUntilMs).toLocaleTimeString()}
+                            </span>
+                          )}
+                          {(t.compactionCount ?? 0) > 0 && (
+                            <span className="pill xs todo" title="上下文自动压缩保活次数">
+                              <UiIconLayers size={10} /> 压缩 ×{t.compactionCount}
+                            </span>
+                          )}
+                          {tokLabel && (
+                            <span className="pill xs todo" style={{ fontFamily: "var(--mono)" }} title="累计 Token 消耗">
+                              {tokLabel}{ctxLabel ? ` / ${ctxLabel}` : " tok"}
+                            </span>
+                          )}
                         </div>
                         <div className="muted" style={{ fontFamily: "var(--mono)", fontSize: 11 }}>
                           {t.threadId.slice(0, 12)} · {t.model ?? "默认"}{t.effort ? ` (${t.effort})` : ""}{timeStr ? ` · ${timeStr}` : ""}
@@ -4491,6 +4626,9 @@ export function AppView() {
                               subagent: { label: "子代理", cls: "codex" },
                               steer: { label: "插话", cls: "awaiting_human" },
                               approval: { label: "审批", cls: "awaiting_human" },
+                              sleep: { label: "休眠", cls: "persistent" },
+                              compaction: { label: "压缩", cls: "todo" },
+                              reroute: { label: "路由", cls: "gemini" },
                             };
                             const tm = typeMeta[act.type] ?? { label: act.type, cls: "todo" };
                             return (
@@ -4740,11 +4878,13 @@ export function AppView() {
                           />
                           <div className="radar-row-main">
                             <span className="radar-row-title">
+                              {it.effort?.toLowerCase() === "persistent" ? "∞ " : ""}
                               {it.role}
                               {it.taskId ? ` · ${it.taskId}` : ""}
                             </span>
                             <span className="radar-row-meta">
                               {it.id.slice(0, 7)} · {it.model ?? "默认"}
+                              {it.effort === "persistent" ? " · 持久" : ""}
                               {artCount > 0 ? ` · ${artCount}产物` : ""}
                               {it.kind === "hist" ? " · 历史" : ""}
                             </span>

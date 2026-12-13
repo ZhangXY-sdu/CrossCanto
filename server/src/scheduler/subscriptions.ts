@@ -39,6 +39,8 @@ export interface ChatGptPlanProfile {
   criticalEffort: string;
   reworkEffort: string;
   lightEffort: string;
+  supportsPersistent: boolean;
+  maxConcurrentPersistent: number;
   summary: string;
 }
 
@@ -63,7 +65,18 @@ export const EFFORT_RANK: Record<string, number> = {
   xhigh: 4,
   max: 5,
   ultra: 6,
+  persistent: 7,
 };
+
+export function isPersistentEffort(effort: string | null | undefined): boolean {
+  return typeof effort === "string" && effort.trim().toLowerCase() === "persistent";
+}
+
+export function isLongHorizonEffort(effort: string | null | undefined): boolean {
+  if (typeof effort !== "string") return false;
+  const norm = effort.trim().toLowerCase();
+  return norm === "persistent" || norm === "ultra" || norm === "max";
+}
 
 export const GOOGLE_PLAN_PROFILES: Record<GooglePlanTier, GooglePlanProfile> = {
   free: {
@@ -108,6 +121,8 @@ export const CHATGPT_PLAN_PROFILES: Record<ResolvedChatGptPlanTier, ChatGptPlanP
     criticalEffort: "medium",
     reworkEffort: "medium",
     lightEffort: "low",
+    supportsPersistent: false,
+    maxConcurrentPersistent: 0,
     summary: "基础免费档：建议单线程运行并保持轻/中推理强度。",
   },
   go: {
@@ -121,6 +136,8 @@ export const CHATGPT_PLAN_PROFILES: Record<ResolvedChatGptPlanTier, ChatGptPlanP
     criticalEffort: "medium",
     reworkEffort: "medium",
     lightEffort: "low",
+    supportsPersistent: false,
+    maxConcurrentPersistent: 0,
     summary: "轻量入门档：建议 1 路顺序执行、控制推理强度在 medium 以内。",
   },
   plus: {
@@ -134,6 +151,8 @@ export const CHATGPT_PLAN_PROFILES: Record<ResolvedChatGptPlanTier, ChatGptPlanP
     criticalEffort: "high",
     reworkEffort: "high",
     lightEffort: "low",
+    supportsPersistent: false,
+    maxConcurrentPersistent: 0,
     summary: "5 小时滚动窗口 + 周限额：建议 2 路并发、常规 medium / 关键任务 high，避免瞬时刷空窗口。",
   },
   pro: {
@@ -147,7 +166,9 @@ export const CHATGPT_PLAN_PROFILES: Record<ResolvedChatGptPlanTier, ChatGptPlanP
     criticalEffort: "xhigh",
     reworkEffort: "max",
     lightEffort: "medium",
-    summary: "高额度旗舰个人订阅：支持 4 路并发编队与 xhigh/max 深度推理，胜任全模式重度协作。",
+    supportsPersistent: true,
+    maxConcurrentPersistent: 2,
+    summary: "高额度旗舰个人订阅：支持 4 路并发、GPT-6.3-Astra 与至多 2 路 persistent 长程自主任务（自动预留快车道）。",
   },
   team: {
     tier: "team",
@@ -160,7 +181,9 @@ export const CHATGPT_PLAN_PROFILES: Record<ResolvedChatGptPlanTier, ChatGptPlanP
     criticalEffort: "xhigh",
     reworkEffort: "xhigh",
     lightEffort: "medium",
-    summary: "团队协作订阅：额度较 Plus 更宽裕，推荐 3 路并发与 high/xhigh 阶梯推理。",
+    supportsPersistent: true,
+    maxConcurrentPersistent: 1,
+    summary: "团队协作订阅：额度较 Plus 更宽裕，推荐 3 路并发、high/xhigh 阶梯推理与至多 1 路 persistent 长程任务。",
   },
   edu: {
     tier: "edu",
@@ -173,7 +196,9 @@ export const CHATGPT_PLAN_PROFILES: Record<ResolvedChatGptPlanTier, ChatGptPlanP
     criticalEffort: "xhigh",
     reworkEffort: "xhigh",
     lightEffort: "medium",
-    summary: "高校科研订阅：适合课题组实证与论文协作，推荐 3 路并发与 high/xhigh 推理。",
+    supportsPersistent: true,
+    maxConcurrentPersistent: 1,
+    summary: "高校科研订阅：适合课题组实证与通宵复现，推荐 3 路并发与至多 1 路 persistent 长程自主任务。",
   },
   enterprise: {
     tier: "enterprise",
@@ -186,7 +211,9 @@ export const CHATGPT_PLAN_PROFILES: Record<ResolvedChatGptPlanTier, ChatGptPlanP
     criticalEffort: "xhigh",
     reworkEffort: "max",
     lightEffort: "medium",
-    summary: "企业级高并发配额：支持 6 路满速并发编队与全档位深度推理。",
+    supportsPersistent: true,
+    maxConcurrentPersistent: 3,
+    summary: "企业级高并发配额：支持 6 路满速并发编队、全档位深度推理与多路 persistent 持续长程作业。",
   },
 };
 
@@ -194,10 +221,27 @@ export function normalizeChatGptPlanString(raw: unknown): ResolvedChatGptPlanTie
   if (typeof raw !== "string") return null;
   const s = raw.trim().toLowerCase();
   if (!s) return null;
-  if (s.includes("enterprise")) return "enterprise";
-  if (s.includes("edu")) return "edu";
+  if (
+    s.includes("enterprise") ||
+    s === "ent26" ||
+    s === "hc_consumption" ||
+    s === "law" ||
+    s === "finserv"
+  ) {
+    return "enterprise";
+  }
+  if (s.includes("edu") || s === "sci" || s.startsWith("sci_")) return "edu";
   if (s.includes("team") || s.includes("business")) return "team";
-  if (s === "pro" || s.includes("chatgpt_pro") || s.includes("chatgpt-pro") || /\bpro\b/.test(s)) return "pro";
+  if (
+    s === "pro" ||
+    s === "prolite" ||
+    s === "promax" ||
+    s.includes("chatgpt_pro") ||
+    s.includes("chatgpt-pro") ||
+    /\bpro\b/.test(s)
+  ) {
+    return "pro";
+  }
   if (s === "plus" || s.includes("chatgpt_plus") || s.includes("chatgpt-plus") || /\bplus\b/.test(s)) return "plus";
   if (s === "go" || s.includes("chatgpt_go") || s.includes("chatgpt-go")) return "go";
   if (s === "free" || s.includes("chatgpt_free")) return "free";

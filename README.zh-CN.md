@@ -15,9 +15,9 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-0.9.1-3b4cca?style=flat-square" alt="Version" />
+  <img src="https://img.shields.io/badge/Version-0.10.0-3b4cca?style=flat-square" alt="Version" />
   <img src="https://img.shields.io/badge/Extra%20API%20Cost-%240-047857?style=flat-square" alt="Zero Extra API Cost" />
-  <img src="https://img.shields.io/badge/Tests-29%20Passing%20(8--Class%20Chaos)-047857?style=flat-square" alt="29 Tests Passing" />
+  <img src="https://img.shields.io/badge/Tests-34%20Passing%20(8--Class%20Chaos)-047857?style=flat-square" alt="34 Tests Passing" />
   <img src="https://img.shields.io/badge/Multi--Agent-Gemini%20Swarm%20%C3%97%20GPT%20Codex-3b4cca?style=flat-square" alt="Hybrid Swarm" />
   <img src="https://img.shields.io/badge/MCP%20Tools-36%20Ready-0284c7?style=flat-square" alt="36 MCP Tools" />
   <img src="https://img.shields.io/badge/Node-%3E%3D22.5%20(node%3Asqlite)-339933?style=flat-square" alt="Node 22.5+" />
@@ -78,6 +78,7 @@ cd duo-team
 
 ## 2. 核心特色总览（v0.7.0 可靠性攻坚 × 公开实证 Benchmark × AI 科研工作台）
 
+- **∞ GPT-6.3-Astra + `persistent` 长程自主调度引擎（v0.10.0 全新升级）**：全面适配 Codex CLI `0.177.3+`、`gpt-6.3-astra` 与 `persistent`（可连续工作数十小时）推理档位——内置**DAG 下游解锁面优先级调度 + 快车道槽位预留**（避免长程作业饿死短任务与评审）、**6–72 小时滚动心跳租约保活**、**12 小时过夜审批保护**、**按强度与 `clock.sleep` 休眠感知的零误报看门狗**、**自动异步防阻塞发车**，以及实时 `sleep` / `contextCompaction` / `tokenUsage` / `patchUpdated` 协议遥测。
 - **🔥 崩溃恢复内核 + 8 大类故障注入实测通过（v0.7.0 可靠性攻坚）**：全面转向可靠性驱动开发——新增 `claim_token` 原子绑定与故障回收、`serverInstanceId` MCP 冷启僵尸任务自动对账（同时保护启动中任务）、`429` / 额度归零即时熔断器（击穿 60s 健康缓存）、人工审批超时看门狗与重启清理；经 8 大类真实故障注入测试（真实 `SIGKILL` 崩溃、旧事件重放竞态、真实 `StdioClientTransport` 冷启、RPC 丢包超时、额度归零与 429、双 `worker_threads` SQLite 并发写压测、Git Worktree 脏主分支/冲突回滚、审批超时与崩溃）**27/27 全绿零抖动**。
 - **🧪 公开可复现四领域 Benchmark + 真实 Dogfooding 实录（拒绝空谈，用实测说话）**：
   - 📊 **[公开 Benchmark 实测报告（benchmarks/RESULTS.md）](./benchmarks/RESULTS.md)**（零 LLM 裁判偏差、确定性脚本自动评分，[复现指南](./benchmarks/README.md)）：在 5 文件跨学科对抗审计任务（18 项实证缺陷）中，单跑 Gemini 检出 **13/18（72.2%）**、单跑 GPT 检出 **15/18（83.3%）**，**Duo-Team 盲法并行 + 跨模型质询检出 18/18（100%，较单模型提升 +16.7~27.8 个百分点）** 且剔除 5 项过度推测；同时坦诚报告简单单文件任务单模型即可 100/100 饱和且更快。

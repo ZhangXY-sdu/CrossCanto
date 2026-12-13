@@ -975,6 +975,7 @@ textarea {
 .pill.done, .pill.completed { background: var(--emerald-soft); color: var(--emerald); }
 .pill.in_review, .pill.awaiting_human, .pill.waiting_approval { background: var(--amber-soft); color: var(--amber); }
 .pill.rework, .pill.blocked, .pill.failed, .pill.interrupted { background: var(--rose-soft); color: var(--rose); }
+.pill.persistent { background: var(--violet-soft); color: var(--violet); font-weight: 600; }
 
 .dot {
   width: 7px;
@@ -1065,6 +1066,7 @@ textarea {
   animation: toastPop 0.38s var(--ease-spring) both;
 }
 
+.alert-card.info { background: var(--indigo-soft); color: var(--indigo); border: 1px solid rgba(59, 76, 202, 0.22); }
 .alert-card.warning { background: var(--amber-soft); color: var(--amber); border: 1px solid rgba(217, 119, 6, 0.25); }
 .alert-card.error { background: var(--rose-soft); color: var(--rose); border: 1px solid rgba(225, 29, 72, 0.26); }
 

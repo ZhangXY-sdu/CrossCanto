@@ -322,6 +322,35 @@ export const UiIconSend = (p: IconProps) => (
   </Svg>
 );
 
+export const UiIconInfinity = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M18.178 8c5.096 0 5.096 8 0 8-5.095 0-7.133-8-12.739-8-4.585 0-4.585 8 0 8 5.606 0 7.644-8 12.74-8z" />
+  </Svg>
+);
+
+export const UiIconMoon = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+  </Svg>
+);
+
+export const UiIconLayers = (p: IconProps) => (
+  <Svg {...p}>
+    <polygon points="12 2 2 7 12 12 22 7 12 2" />
+    <polyline points="2 17 12 22 22 17" />
+    <polyline points="2 12 12 17 22 12" />
+  </Svg>
+);
+
+export const UiIconArrowRightLeft = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="m16 3 4 4-4 4" />
+    <path d="M20 7H4" />
+    <path d="m8 21-4-4 4-4" />
+    <path d="M4 17h16" />
+  </Svg>
+);
+
 export function CategoryIcon({ category, size = 12.5 }: { category: string; size?: number }) {
   switch (category) {
     case "image":
@@ -369,6 +398,12 @@ export function ActivityIcon({ type, size = 11.5 }: { type: string; size?: numbe
       return <UiIconCompass size={size} />;
     case "approval":
       return <UiIconShield size={size} />;
+    case "sleep":
+      return <UiIconMoon size={size} />;
+    case "compaction":
+      return <UiIconLayers size={size} />;
+    case "reroute":
+      return <UiIconArrowRightLeft size={size} />;
     default:
       return <UiIconClock size={size} />;
   }

@@ -21,10 +21,14 @@ You have direct access to the **Duo-Team MCP Bridge** (`duo-team_bridge`), which
 4. After major decisions, bug resolutions, or methodology agreements, persist them via `team_memory_add` (`decision` / `pitfall` / `fact` / `convention`, setting `pinned: true` for core constraints) so both Gemini and Codex never repeat mistakes.
 5. Optionally call `open_workbench` so the user can watch the live task board, project tree, memory, debate stream, and all running Codex subagents in the Antigravity side pane.
 
-## Intelligent DAG Scheduling & Self-Healing (智能调度与自愈)
+## Intelligent DAG Scheduling, Persistent Marathons & Self-Healing (智能调度、长程持久模式与自愈)
 
-- **先诊断再调度**：执行多任务项目前，调用 `team_schedule_plan` 获取当前 DAG 拓扑波次（Wave 1 → Wave 2…）、关键路径、是否存在依赖死锁环、停滞线程看门狗告警，以及复杂度自适应模型路由建议。
-- **一键波次并发发车**：调用 `team_auto_dispatch` 自动按并发上限拉起本波次所有就绪的 Codex 任务（自动附带 `.duo-team/memory.md` 与上游产物摘要，Git 仓库并行写入自动开独立 Worktree）。
+- **先诊断再调度**：执行多任务项目前，调用 `team_schedule_plan` 获取当前 DAG 拓扑波次（Wave 1 → Wave 2…）、关键路径、下游解锁影响面（`downstreamCount`）、长程槽位配额（`persistentSummary`）、是否存在依赖死锁环、按思考强度与休眠感知的看门狗告警，以及适配 **GPT-6.3-Astra / `persistent`** 的复杂度路由建议。
+- **一键优先级波次发车 + 快车道保留**：调用 `team_auto_dispatch` 按「返工优先 → 关键路径 → 最大下游解锁数」顺序原子认领并并发拉起就绪 Codex 任务（自动附带 `.duo-team/memory.md` 与上游产物摘要，Git 仓库并行写入自动开独立 Worktree）。当存在 `persistent` 长程任务时，自动实施并发槽位上限（如 Pro 档至多 2 路 `persistent`）并**始终预留至少 1 路快车道**给评审、短任务与 Swarm 接力，防止长程作业饿死交互通道。
+- **GPT-6.3-Astra + `persistent`（∞ 持久长程模式）编排纪律**：
+  - 仅在真正需要数小时至数十小时连续自主推进的任务（如端到端架构迁移、大规模重构、全量计量复现、大型 Benchmark）且订阅余量充足（建议 ≥35%）时启用 `effort="persistent"`；日常短任务与快速评审优先使用 `medium`/`high`/`xhigh`（或 `gpt-6.2-sol`）。
+  - `codex_spawn` 与 `codex_message` 在 `effort="persistent"` 且未显式指定 `async` 时会**自动切换为异步发车**，并自动注入「结构化计划 + 阶段落盘 + 自验闭环」协议，同时由服务端每 60 秒自动滚动续期 SQLite 任务租约（6–72 小时）并将过夜审批看门狗放宽至 12 小时。
+  - 监控长程线程时，切勿同步死等：结合 `codex_wait(timeoutMs=0)`（查看 `elapsedMs`、`sleepingUntil`、`compactionCount`、`tokenUsage`、`recommendedPollSec`）或 Antigravity 的 `/schedule` 定时巡检、或 `team_swarm_relay(action="to_swarm", waitForEvent=true)` 接收长程里程碑与完成事件；需要中途纠偏时直接用 `codex_message(..., steerIfRunning=true)` 实时插话。
 - **验证与自动自愈返工**：任务产出后调用 `team_self_heal`，自动运行 `verifyCommand` 与产物校验；若失败且未超 `maxReworks`，系统自动将错误日志打回原 Codex 线程开启自愈修复，超限则自动转为 `awaiting_human` 交由用户决策。
 
 ## Multi-Subagent Parallel Execution (多开 Subagent 编队)
